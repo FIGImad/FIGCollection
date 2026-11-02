@@ -1,4 +1,4 @@
-﻿using FIGCommon.Exceptions;
+using FIGCommon.Exceptions;
 using FIGCommon.Models;
 using Microsoft.Data.SqlClient;
 using System.Data;
@@ -489,7 +489,9 @@ namespace FIGCommon.DataAccess
             return rec;
         }
 
-        public static List<PriceDataRS> UpsertPriceData(List<PriceDataRS> list)
+        public static List<PriceDataRS> UpsertPriceData(List<PriceDataRS> list) => UpsertPriceData(list, logDeadlocks: true);
+
+        public static List<PriceDataRS> UpsertPriceData(List<PriceDataRS> list, bool logDeadlocks)
         {
             SqlConnection? connection = null;
             SqlTransaction? transaction = null;
@@ -522,9 +524,12 @@ namespace FIGCommon.DataAccess
                 }
                 catch (Exception rollbackEx)
                 {
-                    _logger?.LogError($"Rollback failed - {rollbackEx.Message}");
+                    // SQL Server already rolls back a deadlock victim's transaction.
+                    if (ex is not SqlException sql || !sql.Errors.Cast<SqlError>().Any(e => e.Number == 1205))
+                        _logger?.LogError(rollbackEx, "Price upsert rollback failed");
                 }
-                _logger?.LogError($"UpsertPriceData Error - {ex.Message}");
+                if (logDeadlocks || ex is not SqlException sqlError || !sqlError.Errors.Cast<SqlError>().Any(e => e.Number == 1205))
+                    _logger?.LogError(ex, "UpsertPriceData failed");
                 throw; // Re-throw to let caller know operation failed
             }
             finally
@@ -536,7 +541,9 @@ namespace FIGCommon.DataAccess
         }
 
 
-        public static int BulkPriceAppendEx(List<PriceDataRS> data)
+        public static int BulkPriceAppendEx(List<PriceDataRS> data) => BulkPriceAppendEx(data, useTransaction: false);
+
+        public static int BulkPriceAppendEx(List<PriceDataRS> data, bool useTransaction)
         {
             int dataSetId = data.Count > 0 ? data[0].DataSetId : -1;
             if (dataSetId > 0 && data.Count > 0)
@@ -583,7 +590,7 @@ namespace FIGCommon.DataAccess
                         table.Rows.Add(_createRow(recEnumerator.Current));
                     }
                 }
-                RBASE.WriteTable(table);
+                RBASE.WriteTable(table, useTransaction);
             }
             return 0;
         }
@@ -717,11 +724,10 @@ namespace FIGCommon.DataAccess
             // Select the newest timestamps before returning the correction window in ascending order.
             using var connection = tx == null ? new SqlConnection(ConnectionString) : null;
             connection?.Open();
-            string overlay=StudyOverrideProjection(tx?.Connection??connection!,tx);
             using var command = new SqlCommand($"""
-                SELECT Id,StudyColId,RawTime,[Open],High,Low,[Close],Volume,Studies,StudiesOverride
+                SELECT Id,StudyColId,RawTime,[Open],High,Low,[Close],Volume,Studies
                 FROM (
-                    SELECT TOP (@MaxRec) Id,StudyColId,RawTime,[Open],High,Low,[Close],Volume,Studies,{overlay}
+                    SELECT TOP (@MaxRec) Id,StudyColId,RawTime,[Open],High,Low,[Close],Volume,Studies
                     FROM dbo.StudyHistory {(id == -1 ? "" : "WHERE StudyColId=@StudyColId")}
                     ORDER BY RawTime DESC,Id DESC
                 ) h ORDER BY RawTime,Id;
@@ -742,16 +748,10 @@ namespace FIGCommon.DataAccess
 
         public static List<StudyHistoryRS> GetStudyHistory(int id, long startTime, int maxRec)
         {
-            using var c=new SqlConnection(ConnectionString);c.Open();string overlay=StudyOverrideProjection(c,null);
-            using var cmd=new SqlCommand($"SELECT TOP(@MaxRec) Id,StudyColId,RawTime,[Open],High,Low,[Close],Volume,Studies,{overlay} FROM dbo.StudyHistory WHERE StudyColId=@Id AND RawTime>=@Start ORDER BY RawTime,Id",c);
+            using var c=new SqlConnection(ConnectionString);c.Open();
+            using var cmd=new SqlCommand($"SELECT TOP(@MaxRec) Id,StudyColId,RawTime,[Open],High,Low,[Close],Volume,Studies FROM dbo.StudyHistory WHERE StudyColId=@Id AND RawTime>=@Start ORDER BY RawTime,Id",c);
             cmd.Parameters.AddWithValue("@MaxRec",Math.Max(1,maxRec));cmd.Parameters.AddWithValue("@Id",id);cmd.Parameters.AddWithValue("@Start",startTime);
             using var r=cmd.ExecuteReader();var result=new List<StudyHistoryRS>();var prototype=new StudyHistoryRS();while(r.Read())result.Add(prototype.CreateFromSqlDataReader(r));return result;
-        }
-
-        private static string StudyOverrideProjection(SqlConnection c,SqlTransaction? tx)
-        {
-            using var cmd=new SqlCommand("SELECT COL_LENGTH('dbo.StudyHistory','StudiesOverride')",c,tx);
-            return cmd.ExecuteScalar() is DBNull or null?"CAST(NULL AS varbinary(max)) AS StudiesOverride":"StudiesOverride";
         }
 
         public static int GetStudyHistoryRecordCount(int id, long startTime)

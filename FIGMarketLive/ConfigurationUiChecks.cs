@@ -50,10 +50,18 @@ internal static class ConfigurationUiChecks
             scheduleExchange.Text="CME";scheduleEditor.ApplyExchanges(["CME","NYSE"," CME ","COMEX"]);
             if(scheduleExchange.DropDownStyle!=ComboBoxStyle.DropDown||!scheduleExchange.Items.Cast<string>().SequenceEqual(new[]{"CME","COMEX","NYSE"})||scheduleExchange.Text!="CME")throw new Exception("Schedule exchange must list distinct configured ticker exchanges and retain the selected exchange.");
             if(tabs.TabPages[3].Text!="Study Collections")throw new Exception("Study tab must be named Study Collections.");
-            var performance=Descendants(tabs.TabPages[0]).OfType<GroupBox>().Single(g=>g.Text=="Performance");
-            if(Descendants(performance).OfType<NumericUpDown>().Count()!=5)throw new Exception("All five runtime settings belong in Performance.");
-            var databaseLayout=(TableLayoutPanel)performance.Parent!;var testResults=Descendants(tabs.TabPages[0]).Single(c=>c.Name=="DatabaseTestResults");
-            if(databaseLayout.GetRow(testResults)>=databaseLayout.GetRow(performance))throw new Exception("Database results must appear above Performance.");
+            var generalPages=tabs.TabPages[0].Controls.OfType<TabControl>().Single();
+            if(tabs.TabPages[0].Text!="General"||tabs.TabPages[0].ImageKey!="general"||generalPages.TabCount!=3)throw new Exception("General must contain three configuration tabs.");
+            var expectedGeneral=new[]{("Database Configuration","database",1),("Price-Sync Configurations","priceSync",2),("Regeneration Configurations","regeneration",3)};
+            for(int g=0;g<3;g++)
+            {
+                var page=generalPages.TabPages[g];var expected=expectedGeneral[g];
+                if(page.Text!=expected.Item1||page.ImageKey!=expected.Item2||Descendants(page).OfType<NumericUpDown>().Count()!=expected.Item3)throw new Exception("General settings must be grouped with the requested titles, icons and controls.");
+                generalPages.SelectedIndex=g;Application.DoEvents();
+                using var shot=new Bitmap(form.Width,form.Height);form.DrawToBitmap(shot,new Rectangle(Point.Empty,form.Size));shot.Save(Path.Combine(root,$"general-{g}.png"));
+            }
+            generalPages.SelectedIndex=0;
+            if(!Descendants(generalPages.TabPages[0]).OfType<Label>().Any(l=>l.Text=="SQL Query Timeout (seconds)"))throw new Exception("Database Configuration must include SQL Query Timeout.");
             var studyCatalog=new StudyConfigurationCatalog([new(12,"NQZ6")],
                 [new(){Id="1",Name="1 Min",Seq=1,IntervalLen=60},new(){Id="5",Name="5 Min",Seq=5,IntervalLen=300},new(){Id="10",Name="10 Min",Seq=10,IntervalLen=600},new(){Id="D",Name="1 Day",Seq=100,IntervalLen=86400}],
                 [new(51,12,"5")],[new("L2","FIG.StudyCollections.L2.dll","L2 collection")],
@@ -69,6 +77,9 @@ internal static class ConfigurationUiChecks
             var studyPages=tabs.TabPages[3].Controls.OfType<TabControl>().Single();
             if(studyPages.TabCount!=2||studyPages.TabPages[0].Text!="Collections"||studyPages.TabPages[1].Text!="Collection Types"||studyPages.TabPages[1].ImageKey!="collectionTypes")throw new Exception("Study Collections must group collections and plugin types with icons.");
             var studyToolbar=Descendants(studyPages.TabPages[0]).OfType<ToolStrip>().Single();
+            var regenerateStudy=studyToolbar.Items.OfType<ToolStripButton>().Single(b=>b.Text=="Regenerate");
+            int regenerateIndex=studyToolbar.Items.IndexOf(regenerateStudy);
+            if(regenerateStudy.Image is null||studyToolbar.Items[regenerateIndex-1] is not ToolStripSeparator||studyToolbar.Items[regenerateIndex+1] is not ToolStripSeparator||studyToolbar.Items[regenerateIndex+2].Text!="Refresh")throw new Exception("Regenerate must appear after the separator before Refresh.");
             var up=studyToolbar.Items.OfType<ToolStripButton>().Single(b=>b.ToolTipText=="Move Study Collection Up");
             var down=studyToolbar.Items.OfType<ToolStripButton>().Single(b=>b.ToolTipText=="Move Study Collection Down");
             if(up.Image is null||down.Image is null||!studyGrid.Columns.Cast<DataGridViewColumn>().Any(c=>c.DataPropertyName=="OrderSeq"))throw new Exception("Study order column and arrow icons are required.");
@@ -78,9 +89,9 @@ internal static class ConfigurationUiChecks
             var studySave=studyToolbar.Items.OfType<ToolStripButton>().Single(b=>b.ToolTipText=="Save Study Collection");
             if(studyToolbar.Items.OfType<ToolStripButton>().Any(b=>b.Margin.Left!=4||b.Margin.Right!=4))throw new Exception("Configuration toolbar icons must use compact, consistent spacing.");
             studyAdd.PerformClick();Application.DoEvents();
-            if(studyRemove.Enabled||studySave.Enabled)throw new Exception("New empty study must not enable Delete or Save.");
+            if(regenerateStudy.Enabled||studyRemove.Enabled||studySave.Enabled)throw new Exception("New empty study must not enable Delete or Save.");
             studyGrid.CurrentCell=studyGrid.Rows[0].Cells[0];studyGrid.Rows[0].Selected=true;Application.DoEvents();
-            if(!studyRemove.Enabled||studySave.Enabled||!Descendants(tabs.TabPages[3]).OfType<Label>().Any(l=>l.Text=="Editing StudyCol 201"))throw new Exception($"Study selection must show the editing label, enable Delete and keep clean Save disabled. Delete={studyRemove.Enabled}, Save={studySave.Enabled}; {string.Join(" | ",Descendants(tabs.TabPages[3]).OfType<Label>().Select(l=>l.Text))}");
+            if(!regenerateStudy.Enabled||!studyRemove.Enabled||studySave.Enabled||!Descendants(tabs.TabPages[3]).OfType<Label>().Any(l=>l.Text=="Editing StudyCol 201"))throw new Exception($"Study selection must show the editing label, enable Delete and keep clean Save disabled. Delete={studyRemove.Enabled}, Save={studySave.Enabled}; {string.Join(" | ",Descendants(tabs.TabPages[3]).OfType<Label>().Select(l=>l.Text))}");
             var orderPanel=Descendants(studyPages.TabPages[0]).OfType<StudyConfigurationPanel>().Single();
             tabs.Enabled=false;orderPanel.ApplyCatalog(studyCatalog with{Studies=studyCatalog.Studies.Select(s=>s with{OrderSeq=s.Id==201?2:1}).ToList()},settings.ConnectionString);tabs.Enabled=true;Application.DoEvents();
             if(studyGrid.CurrentRow?.DataBoundItem is not StudyConfigurationRow{Id:201,OrderSeq:2}||studyGrid.CurrentRow.Index!=1||!up.Enabled||down.Enabled)throw new Exception("Busy reorder refresh must move and retain the selected row and restore arrow availability.");
@@ -136,6 +147,11 @@ internal static class ConfigurationUiChecks
             var saveTicker=Descendants(form).OfType<Button>().Single(b=>b.Text=="Save Ticker");
             if(!saveTicker.Parent!.Controls.OfType<ComboBox>().Any()||saveTicker.Image is null)throw new Exception("Save Ticker must sit beside the interval selector and use save.png.");
             if(!dataToolbar.Items.OfType<ToolStripButton>().Any(b=>b.ToolTipText=="Reload DataSets"))throw new Exception("Dataset toolbar must have Reload DataSets.");
+            var datasetReport=dataToolbar.Items.OfType<ToolStripButton>().Single(b=>b.Text=="Dataset Report");
+            var datasetImport=dataToolbar.Items.OfType<ToolStripButton>().Single(b=>b.Text=="Import e-Signal Prices");
+            if(datasetReport.Enabled||datasetImport.Enabled||datasetReport.Image is null||datasetImport.Image is null)throw new Exception("Dataset tools must have icons and require a selection.");
+            int reportIndex=dataToolbar.Items.IndexOf(datasetReport);
+            if(dataToolbar.Items[reportIndex-1] is not ToolStripSeparator||dataToolbar.Items[reportIndex+1]!=datasetImport||dataToolbar.Items[reportIndex+2] is not ToolStripSeparator||dataToolbar.Items[reportIndex+3].Text!="Reload")throw new Exception("Dataset tools must appear between separators before Reload.");
             var exchangeInput=Descendants(form).OfType<ComboBox>().Single(c=>c.AccessibleName=="Contract exchange");
             if(exchangeInput.DropDownStyle!=ComboBoxStyle.DropDown||!exchangeInput.Items.Cast<string>().SequenceEqual(new[]{"CME","CBOT","NYMEX","COMEX","EUREX"}))throw new Exception("FUT must show only futures exchange presets while accepting custom text.");
             exchangeInput.Text="CUSTOM-EXCHANGE";if(exchangeInput.Text!="CUSTOM-EXCHANGE")throw new Exception("Exchange must accept values outside its suggestions.");exchangeInput.Text="CME";
@@ -155,7 +171,7 @@ internal static class ConfigurationUiChecks
             if(!datasetGrid.Columns.Cast<DataGridViewColumn>().Any(c=>c.DataPropertyName==nameof(ConfiguredDataSet.StudyUsage))||
                 !datasetGrid.Columns.Cast<DataGridViewColumn>().Any(c=>c.DataPropertyName==nameof(ConfiguredDataSet.SyncStatus)))throw new Exception("Dataset grid must separate study usage and price sync flags.");
             datasetGrid.CurrentCell=datasetGrid.Rows[0].Cells[0];datasetGrid.Rows[0].Selected=true;Application.DoEvents();
-            if(!dataRemove.Enabled||!dataEdit.Enabled||!dataSync.Enabled||dataSync.Checked||dataSync.CheckOnClick)throw new Exception("Dataset toolbar must follow selection and use a persisted pressed-state sync button.");
+            if(!datasetReport.Enabled||!datasetImport.Enabled||!dataRemove.Enabled||!dataEdit.Enabled||!dataSync.Enabled||dataSync.Checked||dataSync.CheckOnClick)throw new Exception("Dataset toolbar must follow selection and use a persisted pressed-state sync button.");
             form.DisplayDataSets([new(51,12,"NQ#F","NQZ6","FUT","1","1 Min",1,true,20261218,"CME"),new(52,13,"ABC","ABC","STK","1","1 Min",0,false,0,"NYSE"),new(53,14,"DEF","DEF","STK","1","1 Min",0,false,0,"NASDAQ")]);Application.DoEvents();
             if(!dataSync.Checked)throw new Exception("Enabled SQL Monitor must show the sync button pressed.");
             foreach(int stockRow in new[]{1,2})
@@ -265,10 +281,11 @@ internal static class ConfigurationUiChecks
             Descendants(pages.TabPages[0]).OfType<NumericUpDown>().Single(n=>n.Name=="StudyBatchSize").Value=2500;
             Descendants(pages.TabPages[0]).OfType<NumericUpDown>().Single(n=>n.Name=="CheckpointEveryBars").Value=7500;
             var backupPoll=Descendants(pages.TabPages[0]).OfType<NumericUpDown>().Single(n=>n.Name=="BackupPollSeconds");backupPoll.Value=75;
+            Descendants(pages.TabPages[0]).OfType<NumericUpDown>().Single(n=>n.Name=="PriceReconciliationSeconds").Value=180;
             allowLocalSave=false;draftForm.Close();Application.DoEvents();
             if(draftForm.IsDisposed||!draftForm.Visible)throw new Exception("Cancel must keep a dialog with unsaved database settings open.");
             allowLocalSave=true;draftForm.Close();Application.DoEvents();
-            if(SettingsFile.Load(promptPath).PriceHistoryMinutes!=123||SettingsFile.Load(promptPath).PollSeconds!=75||SettingsFile.Load(promptPath).StudySqlTimeoutSeconds!=480||SettingsFile.Load(promptPath).StudyBatchSize!=2500||SettingsFile.Load(promptPath).CheckpointEveryBars!=7500)throw new Exception("Save on close must persist database catch-up, backup reconciliation and study limits.");
+            if(SettingsFile.Load(promptPath).PriceReconciliationSeconds!=180||SettingsFile.Load(promptPath).PriceHistoryMinutes!=123||SettingsFile.Load(promptPath).PollSeconds!=75||SettingsFile.Load(promptPath).StudySqlTimeoutSeconds!=480||SettingsFile.Load(promptPath).StudyBatchSize!=2500||SettingsFile.Load(promptPath).CheckpointEveryBars!=7500)throw new Exception("Save on close must persist price reconciliation, database catch-up, backup reconciliation and study limits.");
         }
         bool contractSaved=false;
         using(var edit=new TickerContractForm(new(51,12,"NQ#F","NQZ6","FUT","1","1 Min",1),new(){Symbol="NQ",LocalSymbol="NQZ6",SecurityType="FUT",Expiry="202612"},(local,expiry,id,ct)=>{contractSaved=local=="NQH7"&&expiry=="202703"&&id is null;return Task.CompletedTask;}))
@@ -301,6 +318,34 @@ internal static class ConfigurationUiChecks
             if(!secret.Enabled||!Descendants(adminDialog).OfType<Label>().Any(l=>l.Text.Contains("mapped_application_user")))throw new Exception("Administrator setup must identify the mapped user and mask one-time credentials.");
             adminDialog.Close();Application.DoEvents();
             if(administratorChanges!=0||secret.Text.Length!=0)throw new Exception("Cancelling administrator setup must clear credentials without stopping workers or executing changes.");
+        }
+        using(var scopedBranding=new BrandingAssets())
+        {
+            using var report=new DataSetReportPanel(()=>settings.ConnectionString,_=>Task.CompletedTask,scopedBranding,51);
+            if(Descendants(report).OfType<ComboBox>().Any()||!Descendants(report).OfType<Button>().Any(b=>b.Text=="Refresh report"&&b.Enabled))
+                throw new Exception("Scoped report must omit the dataset selector and offer Refresh report.");
+            int scopedLoads=0;
+            using var importer=new ImportPricesPanel(()=>settings.ConnectionString,_=>Task.CompletedTask,ct=>{scopedLoads++;return Task.FromResult(new List<StudyTicker>());},new(51,12,"NQ#F","NQZ6","FUT","1","1 Min",1));
+            importer.RefreshTickersAsync(CancellationToken.None).GetAwaiter().GetResult();
+            if(scopedLoads!=0||Descendants(importer).OfType<ComboBox>().Count()!=1||Descendants(importer).OfType<Button>().Any(b=>b.Text=="Refresh Tickers"))
+                throw new Exception("Scoped import must use the selected ticker without loading or selecting tickers.");
+        }
+        using(var singleRun=new StudyRegenerationForm(settings,new(201,12,"1","L2","{}",true,"NQ","1 Min"),null))
+        using(var secondRun=new StudyRegenerationForm(settings,new(202,12,"1","L2","{}",true,"NQ","1 Min"),null))
+        {
+            foreach(var dialog in new[]{singleRun,secondRun}){dialog.ShowInTaskbar=false;dialog.StartPosition=FormStartPosition.Manual;dialog.Location=new(-32000,-32000);dialog.Show();}
+            Application.DoEvents();
+            if(singleRun.Modal||secondRun.Modal||!singleRun.Enabled||!secondRun.Enabled||Descendants(singleRun).OfType<DataGridView>().Any())throw new Exception("Single collection regeneration windows must be modeless and omit table selection.");
+            if(!Descendants(singleRun).OfType<CheckBox>().Any(c=>c.Text=="Full")||!Descendants(singleRun).OfType<Label>().Any(l=>l.Text==StudyRegenerationForm.FullExplanation)||!Descendants(singleRun).OfType<StatusStrip>().Any())throw new Exception("Regeneration must explain Full mode and show a status bar.");
+            using var bitmap=new Bitmap(singleRun.Width,singleRun.Height);singleRun.DrawToBitmap(bitmap,new Rectangle(Point.Empty,singleRun.Size));bitmap.Save(Path.Combine(root,"study-regeneration.png"));
+            singleRun.Close();secondRun.Close();
+        }
+        using(var switchWindow=new Form{Width=240,Height=120,ShowInTaskbar=false,StartPosition=FormStartPosition.Manual,Location=new(-32000,-32000)})
+        using(var switchBranding=new BrandingAssets())
+        {
+            var toggle=new StartStopSwitch();switchWindow.Controls.Add(toggle);switchWindow.Show();Application.DoEvents();
+            if(toggle.AutoCheck||toggle.Checked||toggle.Text!="Start")throw new Exception("Start switch must begin off and wait for worker state before changing.");
+            using var bitmap=new Bitmap(switchWindow.Width,switchWindow.Height);switchWindow.DrawToBitmap(bitmap,new Rectangle(Point.Empty,switchWindow.Size));bitmap.Save(Path.Combine(root,"start-switch.png"));switchWindow.Close();
         }
         int tickerLoads=0;
         using(var tools=new ToolsForm(settings.ConnectionString,ct=>{tickerLoads++;return Task.FromResult(new List<StudyTicker>{new(12,"NQZ6"),new(13,"ESZ6")});},_=>{mutationStops++;return Task.CompletedTask;}))

@@ -23,6 +23,8 @@ internal sealed class StudyConfigurationPanel : UserControl
     private readonly ToolStrip toolbar=new(){Dock=DockStyle.Fill,GripStyle=ToolStripGripStyle.Hidden,ImageScalingSize=new(20,20)};
     private readonly ToolStripButton removeStudy=new(){Text="Remove",ToolTipText="Delete Study Collection",DisplayStyle=ToolStripItemDisplayStyle.Image,Enabled=false};
     private readonly ToolStripButton saveStudy=new(){Text="Save",ToolTipText="Save Study Collection",DisplayStyle=ToolStripItemDisplayStyle.Image,Enabled=false};
+    private readonly ToolStripButton regenerateStudy=new(){Text="Regenerate",ToolTipText="Regenerate selected Study Collection",DisplayStyle=ToolStripItemDisplayStyle.Image,Enabled=false};
+    internal Action<StudyConfigurationRow>? RegenerateRequested;
     private readonly ToolStripButton moveUp=new(){Text="Move up",ToolTipText="Move Study Collection Up",DisplayStyle=ToolStripItemDisplayStyle.Image,Enabled=false};
     private readonly ToolStripButton moveDown=new(){Text="Move down",ToolTipText="Move Study Collection Down",DisplayStyle=ToolStripItemDisplayStyle.Image,Enabled=false};
     private readonly Label editorTitle=new(){Text="New StudyCol",AutoSize=true,Font=new Font(SystemFonts.DefaultFont,FontStyle.Bold)};
@@ -71,7 +73,10 @@ internal sealed class StudyConfigurationPanel : UserControl
             moveUp.Image=branding.Image("up-arrow.png");moveDown.Image=branding.Image("dn-arrow.png");
             moveUp.Click+=async(_,_)=>await run(ct=>MoveAsync(-1,ct));moveDown.Click+=async(_,_)=>await run(ct=>MoveAsync(1,ct));
             toolbar.Items.Add(moveUp);toolbar.Items.Add(moveDown);
-            toolbar.Items.Add(new ToolStripSeparator());toolbar.Items.Add(Action("Refresh","Reload Study Collections","reload.png",async ct=>{if(ConfirmDiscardChanges("reloading Study Collections"))await ReloadAsync(ct);}));
+            toolbar.Items.Add(new ToolStripSeparator());
+            regenerateStudy.Image=branding.Image("regenerate.png");
+            regenerateStudy.Click+=(_,_)=>{if(rows.CurrentRow?.DataBoundItem is StudyConfigurationRow selected&&regenerateStudy.Enabled)RegenerateRequested?.Invoke(selected);};
+            toolbar.Items.Add(regenerateStudy);toolbar.Items.Add(new ToolStripSeparator());toolbar.Items.Add(Action("Refresh","Reload Study Collections","reload.png",async ct=>{if(ConfirmDiscardChanges("reloading Study Collections"))await ReloadAsync(ct);}));
             BrandingAssets.StyleToolbar(toolbar);
             Add(layout,toolbar);Add(layout,rows,true);Add(layout,status);Add(layout,editorTitle);
             var instrumentRow=Flow();Field(instrumentRow,"Ticker",ticker);Field(instrumentRow,"Interval",interval);Add(layout,instrumentRow);
@@ -221,6 +226,7 @@ internal sealed class StudyConfigurationPanel : UserControl
         }
         bool hasSelection=studyId>0&&rows.CurrentRow?.Selected==true&&rows.CurrentRow.DataBoundItem is StudyConfigurationRow selected&&selected.Id==studyId;
         removeStudy.Enabled=hasSelection;
+        regenerateStudy.Enabled=hasSelection&&loadedConnection==connection()&&!HasUnsavedChanges;
         int position=catalog?.Studies.FindIndex(s=>s.Id==studyId)??-1;
         moveUp.Enabled=hasSelection&&loadedConnection==connection()&&position>0;
         moveDown.Enabled=hasSelection&&loadedConnection==connection()&&position>=0&&position<catalog!.Studies.Count-1;

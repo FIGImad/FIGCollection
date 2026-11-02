@@ -31,6 +31,8 @@ public sealed record MarketInstrument
 
 public sealed record MarketBar(long RawTime,decimal Open,decimal High,decimal Low,decimal Close,decimal Volume);
 public sealed record HistoryQuery(MarketInstrument Instrument,long EndRawTime,int BarSeconds,int DurationSeconds);
+/// <summary>Each update replaces the complete OHLCV bar at RawTime; volume is cumulative, not a delta.</summary>
+public sealed record BarStreamQuery(MarketInstrument Instrument,int BarSeconds,bool IncludeExtendedHours=true);
 
 /// <summary>Only market-data operations. Implementations own SDK mapping, request serialization and connection lifetime.</summary>
 public interface IMarketDataAdapter : IAsyncDisposable
@@ -43,6 +45,10 @@ public interface IMarketDataAdapter : IAsyncDisposable
     Task<MarketInstrument> ResolveAsync(MarketInstrument instrument,CancellationToken ct);
     Task<IReadOnlyList<MarketBar>> GetHistoricalBarsAsync(HistoryQuery query,CancellationToken ct);
     Task<decimal?> GetSnapshotAsync(MarketInstrument instrument,CancellationToken ct);
+    /// <summary>May include initial bars; updates replace complete bars. Fail on connection loss or overflow.
+    /// Cancellation must unblock reads and dispose the provider subscription.</summary>
+    IAsyncEnumerable<MarketBar> StreamBarsAsync(BarStreamQuery query,CancellationToken ct)
+        =>throw new NotSupportedException($"{ProviderId} does not support streaming bars.");
 }
 
 public interface IMarketDataAdapterFactory

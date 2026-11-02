@@ -1283,8 +1283,22 @@ namespace FIGCommon.DataAccess
         #endregion ExecuteScalar
 
         #region misc
-        public void WriteTable(DataTable table)
+        public void WriteTable(DataTable table) => WriteTable(table, useTransaction: false);
+
+        public void WriteTable(DataTable table, bool useTransaction)
         {
+            if (useTransaction)
+            {
+                using var connection = new SqlConnection(ConnectionString);
+                connection.Open();
+                using var transaction = connection.BeginTransaction();
+                using var transactionalCopy = new SqlBulkCopy(connection, SqlBulkCopyOptions.FireTriggers, transaction);
+                transactionalCopy.BulkCopyTimeout = 600;
+                transactionalCopy.DestinationTableName = table.TableName;
+                transactionalCopy.WriteToServer(table);
+                transaction.Commit();
+                return;
+            }
             using (SqlBulkCopy bulkCopy = new(ConnectionString, SqlBulkCopyOptions.FireTriggers))
             {
                 bulkCopy.BulkCopyTimeout = 600; // in seconds

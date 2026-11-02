@@ -18,6 +18,10 @@ namespace IBKRProvider.Utilities
         private readonly ILogger? _logger;
         private readonly ConcurrentDictionary<string, ResponseHandle> _responseHandlerMap = new();
         private readonly ConcurrentDictionary<int,ConcurrentQueue<ContractDetails>> _contractChains=new();
+        private readonly ConcurrentDictionary<int,ProviderBarSubscription> _barStreams=new();
+        public void RegisterBarStream(int id,ProviderBarSubscription stream)=>_barStreams[id]=stream;
+        public void RemoveBarStream(int id)=>_barStreams.TryRemove(id,out _);
+        private void FailBarStreams(Exception error){foreach(var stream in _barStreams.Values)stream.Fail(error);}
         public void BeginContractChain(int reqId)=>_contractChains[reqId]=new();
         public void RemoveContractChain(int reqId)=>_contractChains.TryRemove(reqId,out _);
         private readonly List<OrderStatusDto> _orderStatusList = new();
@@ -212,6 +216,7 @@ namespace IBKRProvider.Utilities
 
         public virtual void error(Exception e)
         {
+            FailBarStreams(new IOException("IBKR reader failed.",e));
             Volatile.Write(ref _lastErrorMessage,$"{e.GetType().Name}: {e.Message}");
             _logger?.LogDebug("Exception thrown: " + e.Message);
             foreach (var kvp in _responseHandlerMap)
@@ -228,6 +233,10 @@ namespace IBKRProvider.Utilities
 
         public virtual void error(int id, long errorTime, int errorCode, string errorMsg, string advancedOrderRejectJson)
         {
+            if(errorCode is 1100 or 1101 or 1102 or 1300 or 2103 or 2105)
+                FailBarStreams(new IOException($"IBKR connectivity changed ({errorCode}): {errorMsg}"));
+            else if(_barStreams.TryGetValue(id,out var stream)&&errorCode is not (2104 or 2106 or 2107 or 2108 or 2158 or 2174 or 2176))
+                stream.Fail(new InvalidOperationException($"IBKR bar subscription error {errorCode}: {errorMsg}"));
             Volatile.Write(ref _lastErrorMessage,$"IBKR error {errorCode}: {errorMsg}");
             string errMsg = "";
             if (!Util.StringIsEmpty(advancedOrderRejectJson))
@@ -311,6 +320,7 @@ namespace IBKRProvider.Utilities
 
         public virtual void connectionClosed()
         {
+            FailBarStreams(new IOException("IBKR connection closed; resubscribe after catch-up."));
             _logger?.LogDebug("Connection Closed");
             _connectionSignal.NotifyDisconnected();
             foreach (var kvp in _responseHandlerMap)
@@ -937,6 +947,7 @@ namespace IBKRProvider.Utilities
 
         public virtual void historicalData(int reqId, Bar bar)
         {
+            if(_barStreams.TryGetValue(reqId,out var stream)){stream.Publish(bar);return;}
             List<Bar> bars = new List<Bar>();
             if (historicalDataMap.ContainsKey(reqId))
             {
@@ -951,6 +962,7 @@ namespace IBKRProvider.Utilities
         }
         public virtual void historicalDataEnd(int reqId, string startDate, string endDate)
         {
+            if(_barStreams.ContainsKey(reqId))return;
             List<Bar> bars = new List<Bar>();
             if (historicalDataMap.ContainsKey(reqId))
             {
@@ -1376,6 +1388,7 @@ namespace IBKRProvider.Utilities
         //! [historicalDataUpdate]
         public void historicalDataUpdate(int reqId, Bar bar)
         {
+            if(_barStreams.TryGetValue(reqId,out var stream))stream.Publish(bar);
             //Console.WriteLine("HistoricalDataUpdate. " + reqId + " - Time: " + bar.Time + ", Open: " + Util.DoubleMaxString(bar.Open) + ", High: " + Util.DoubleMaxString(bar.High) +
             //    ", Low: " + Util.DoubleMaxString(bar.Low) + ", Close: " + Util.DoubleMaxString(bar.Close) + ", Volume: " + Util.DecimalMaxString(bar.Volume) +
             //    ", Count: " + Util.IntMaxString(bar.Count) + ", WAP: " + Util.DecimalMaxString(bar.WAP));
@@ -1962,6 +1975,8 @@ namespace IBKRProvider.Utilities
 
         public void Dispose()
         {
+            FailBarStreams(new IOException("IBKR connection disposed."));
+            _barStreams.Clear();
             foreach (var kvp in _responseHandlerMap)
             {
                 kvp.Value.Dispose();

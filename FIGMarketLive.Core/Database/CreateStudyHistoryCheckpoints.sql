@@ -13,8 +13,6 @@ BEGIN TRY
             Studies varbinary(max) NOT NULL CONSTRAINT DF_StudyHistory_MarketLive_BinaryStudies DEFAULT(0x),
             CONSTRAINT FK_StudyHistory_MarketLive_StudyCol FOREIGN KEY(StudyColId) REFERENCES dbo.StudyCol(Id));
     IF COL_LENGTH('dbo.StudyHistory','CheckpointState') IS NULL ALTER TABLE dbo.StudyHistory ADD CheckpointState nvarchar(max) NULL;
-    IF COL_LENGTH('dbo.StudyHistory','StudiesOverride') IS NULL ALTER TABLE dbo.StudyHistory ADD StudiesOverride varbinary(max) NULL;
-    IF COL_LENGTH('dbo.StudyHistory','StudiesBaseDefinitionHash') IS NULL ALTER TABLE dbo.StudyHistory ADD StudiesBaseDefinitionHash varbinary(32) NULL;
     IF COL_LENGTH('dbo.StudyHistory','CheckpointSavedAt') IS NULL ALTER TABLE dbo.StudyHistory ADD CheckpointSavedAt datetime2 NULL;
     IF COL_LENGTH('dbo.StudyHistory','MarketLiveDefinitionHash') IS NULL ALTER TABLE dbo.StudyHistory ADD MarketLiveDefinitionHash varbinary(32) NULL;
     IF COL_LENGTH('dbo.StudyHistory','MarketLivePrefixHash') IS NULL ALTER TABLE dbo.StudyHistory ADD MarketLivePrefixHash varbinary(32) NULL;

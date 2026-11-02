@@ -1,0 +1,82 @@
+FIGMarketLive -> FIGCharts: StudyHistory single-payload contract
+
+Use after upgrading FIGMarketLive and running database setup / starting studies
+or regeneration. The migration merges existing overrides into Studies before
+removing StudiesOverride and StudiesBaseDefinitionHash. Charts need only Studies.
+
+SQL (use bound parameters; no NOLOCK):
+  SELECT StudyColId,RawTime,[Open],High,Low,[Close],Volume,Studies
+  FROM dbo.StudyHistory
+  WHERE StudyColId=@StudyColId AND RawTime>=@From AND RawTime<@To
+  ORDER BY RawTime;
+
+The unique bar key is (StudyColId,RawTime), not the identity Id. RawTime is signed
+64-bit UTC Unix seconds. OHLC are SQL decimal values; double is suitable for
+plotting. Volume is int32. Studies is varbinary(max), NOT JSON or a FIGDATA file.
+CheckpointState and hash/prefix columns are runtime metadata; charts ignore them.
+
+Read every byte of Studies through the SQL driver's binary API. Respect lengths,
+including chunked retrieval and embedded zero bytes. Do not treat it as C text,
+hex text, base64, a packed struct, or a compressed stream.
+
+FIGS v1 wire format: little endian, no padding
+  4 bytes: ASCII FIGS (46 49 47 53)
+  uint16:  version = 1
+  int32:   entry count (0..100000)
+  repeated entry count times:
+    int32: key UTF-8 byte length
+    bytes: key, no null terminator
+    uint8: type tag
+    bytes: typed value below
+
+  Tag  Type     Value bytes
+   0   Null     none
+   1   Double   IEEE754 binary64, 8 bytes
+   2   Decimal  four uint32 words: low, middle, high, flags
+   3   Int64    signed two's complement, 8 bytes
+   4   Boolean  one byte, exactly 0 or 1
+   5   String   int32 UTF-8 byte length followed by those bytes
+   6   Int32    signed two's complement, 4 bytes
+   7   Single   IEEE754 binary32, 4 bytes
+
+Decimal is the exact .NET decimal.GetBits representation:
+  magnitude = low + middle*2^32 + high*2^64
+  scale = (flags >> 16) & 255, valid range 0..28
+  sign = flags bit 31; all other flag bits must be zero
+  value = (+/- magnitude) / 10^scale
+
+Names are case-sensitive. Reject duplicates. The writer orders keys, but readers
+must not rely on fixed offsets, fixed names, or the same fields on every bar.
+Null is a valid value. Missing/null/non-numeric/non-finite values should appear
+as gaps for numeric plots. Preserve types when displaying strings or exact data.
+
+Payload limit: 16 MiB. Validate magic/version/count, lengths, UTF-8, tags, boolean
+and decimal values, truncation and trailing bytes. Empty dictionary:
+  46 49 47 53 01 00 00 00 00 00
+A zero-length blob is NOT an empty dictionary: treat it as missing/invalid output.
+
+C++20 / Windows integration:
+  #include "StudyHistoryReader.h"
+  figcharts::StudyHistoryBar bar;
+  // Fill identity, time and OHLCV from the SQL scalar columns.
+  bar.studies = figcharts::readStudyHistoryValues(studiesBytes);
+  auto found = bar.studies.find("ExactStudyName");
+  if (found != bar.studies.end()) {
+      double value = figcharts::studyNumber(found->second);
+      // Plot only if std::isfinite(value); otherwise display a gap.
+  }
+
+StudyValueCodec.h already provides decodeFIGS (exact typed dictionary) and
+NumericStudyDecoder (reusable numeric plotting path). StudyHistoryReader.h wraps
+that existing decoder and declares the decoded SQL row structure. DatabaseData.h
+already selects only Studies; no override SQL projection or merging is required.
+
+Refresh: replace loaded bars by (StudyColId,RawTime). Re-read the recent tail to
+catch updates to existing bars, not only rows after the latest timestamp/Id.
+Reload the affected range after regeneration or older price corrections. A tail
+refresh alone cannot detect arbitrary changes to older history. Convert UTC to
+the requested display timezone at presentation time, without changing bar keys.
+
+.NET reader:
+  FIGCommon.Utilities.StudyValueCodec.Decode(studiesBytes)
+Authoritative writer: FIGCommon/Utilities/StudyValueCodec.cs.

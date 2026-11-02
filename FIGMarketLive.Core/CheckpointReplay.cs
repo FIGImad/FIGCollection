@@ -36,7 +36,7 @@ public static class CheckpointReplay
     {
         processing??=new StudyProcessingTiming();
         if(everyBars<1)throw new ArgumentOutOfRangeException(nameof(everyBars));
-        var collection=StudyLayers.Configure(create());bool supported=enabled&&collection.SupportsCheckpoint;
+        var collection=create();bool supported=enabled&&collection.SupportsCheckpoint;
         int covered=0;
         while(covered<prices.Count&&covered<recovery.Published.Count&&recovery.Published[covered].ValidStudies&&SameInputs(prices[covered],recovery.Published[covered].Price))covered++;
         var counts=recovery.Candidates.Select(c=>c.Count).Where(c=>c>0&&c<prices.Count).ToHashSet();
@@ -59,16 +59,16 @@ public static class CheckpointReplay
                 prefix=candidate.Count;message=$"Restored checkpoint at {candidate.RawTime}; replaying {prices.Count-prefix:N0} of {prices.Count:N0} bars.";break;
             }
             catch(Exception ex) when(ex is System.Text.Json.JsonException or InvalidDataException or ArgumentException or InvalidOperationException or NotSupportedException)
-            {collection=StudyLayers.Configure(create());message=$"Checkpoint rejected ({ex.Message}); rebuilding from a compatible state or full history.";}
+            {collection=create();message=$"Checkpoint rejected ({ex.Message}); rebuilding from a compatible state or full history.";}
         }
         var bars=new List<EncodedStudyBar>(prices.Count-prefix);var saved=new List<LiveCheckpoint>();long payloadBytes=0;string? warning=null;
-        using var encoder=new StudyLayers.Encoder();
+        using var encoder=new StudyBinaryCodec.Encoder();
         for(int i=prefix;i<prices.Count;i++)
         {
             ct.ThrowIfCancellationRequested();var p=prices[i];
             if(i>0&&p.RawTime<=prices[i-1].RawTime||p.High<p.Low||p.Open<p.Low||p.Open>p.High||p.Close<p.Low||p.Close>p.High||p.Volume<0)throw new InvalidDataException("Invalid replay prices.");
             long started=Stopwatch.GetTimestamp();var output=collection.Calc([new PriceDataRS(p)],0).Single();processing.Calculation(started);
-            started=Stopwatch.GetTimestamp();bars.Add(encoder.Encode(output));processing.Encoding(started);
+            started=Stopwatch.GetTimestamp();bars.Add(new(output.Price,encoder.Encode(output.Studies)));processing.Encoding(started);
             int count=i+1;
             if(supported&&warning is null&&i<prices.Count-1&&count>=everyBars&&(count%everyBars==0||i==prices.Count-2))
             {

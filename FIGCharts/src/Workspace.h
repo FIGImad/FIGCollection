@@ -4,7 +4,7 @@ std::string workspaceBaseline;
 
 struct WorkspaceWindow {bool exists=false,visible=false;int show=SW_SHOWNORMAL;RECT rect{};};
 std::map<int,WorkspaceWindow> workspaceWindows;
-std::vector<HWND> workspaceHandles(){return {window,legendWindow,financialWindow,settingsWindow,gotoWindow,backgroundWindow};}
+std::vector<HWND> workspaceHandles(){return {window,legendWindow,financialWindow,settingsWindow,gotoWindow,backgroundWindow,signalReportWindow};}
 std::string workspaceSnapshot() {
     std::ostringstream out;out<<std::setprecision(17)<<"FIGChartsWorkspace 1\n";
     out<<std::quoted(utf8(currentFile.empty()?L"":(currentFile.wstring().starts_with(L"database:")?currentFile.wstring():std::filesystem::absolute(currentFile).wstring())))<<'\n'<<preferences.chartType<<' '<<preferences.dark<<' '<<preferences.legend<<' '<<preferences.financialLegend<<' '<<preferences.timeMode<<' '<<std::quoted(utf8(preferences.zoneKey))<<' '<<std::quoted(preferences.title)<<'\n';
@@ -13,7 +13,7 @@ std::string workspaceSnapshot() {
     auto old=savedStudies;savedStudies.clear();for(auto e:options.studies)savedStudies[data.studies[e.index].name]=e;
     std::ostringstream settings;try{writeSettingsStream(settings);}catch(...){savedStudies=old;throw;}savedStudies=old;
     out<<std::quoted(settings.str())<<'\n'<<options.studies.size();for(auto e:options.studies)out<<' '<<std::quoted(data.studies[e.index].name);out<<'\n';
-    auto handles=workspaceHandles();for(size_t i=0;i<handles.size();++i){WorkspaceWindow state;auto h=handles[i];if(h){WINDOWPLACEMENT p{sizeof(p)};GetWindowPlacement(h,&p);state={true,IsWindowVisible(h)!=FALSE,static_cast<int>(p.showCmd),p.rcNormalPosition};if(state.show==SW_SHOWMINIMIZED)state.show=SW_SHOWNORMAL;}else if(workspaceWindows.contains(static_cast<int>(i)))state=workspaceWindows.at(static_cast<int>(i));
+    auto handles=workspaceHandles();for(size_t i=0;i<6;++i){WorkspaceWindow state;auto h=handles[i];if(h){WINDOWPLACEMENT p{sizeof(p)};GetWindowPlacement(h,&p);state={true,IsWindowVisible(h)!=FALSE,static_cast<int>(p.showCmd),p.rcNormalPosition};if(state.show==SW_SHOWMINIMIZED)state.show=SW_SHOWNORMAL;}else if(workspaceWindows.contains(static_cast<int>(i)))state=workspaceWindows.at(static_cast<int>(i));
         out<<state.exists<<' '<<state.visible<<' '<<state.show<<' '<<state.rect.left<<' '<<state.rect.top<<' '<<state.rect.right<<' '<<state.rect.bottom<<'\n';}
     out<<financialExpandedRect.left<<' '<<financialExpandedRect.top<<' '<<financialExpandedRect.right<<' '<<financialExpandedRect.bottom<<'\n';
     for(auto list:{legendStudies,financialValues,financialSides}){int count=list?Header_GetItemCount(ListView_GetHeader(list)):0;out<<count;for(int i=0;i<count;++i)out<<' '<<ListView_GetColumnWidth(list,i);out<<'\n';}
@@ -25,9 +25,15 @@ std::string workspaceSnapshot() {
     out<<"REPORTCOLUMNS";for(int width:currentSignalReportWidths())out<<' '<<width;out<<'\n';
     out<<"DISPLAY "<<panelFontBold[0]<<' '<<panelFontBold[1]<<' '<<panelFontBold[2]<<' '<<true<<' '<<signalReportSorts.size();for(auto [col,descending]:signalReportSorts)out<<' '<<col<<' '<<descending;out<<'\n';
     out<<"FINMETRICS";for(bool enabled:financialTopEnabled)out<<' '<<enabled;out<<'\n';
+    out<<"LIVEMODE "<<liveMode<<'\n';
+    WorkspaceWindow report;auto h=signalReportWindow;
+    if(h){WINDOWPLACEMENT placement{sizeof(placement)};GetWindowPlacement(h,&placement);report={true,IsWindowVisible(h)!=FALSE,static_cast<int>(placement.showCmd),placement.rcNormalPosition};if(report.show==SW_SHOWMINIMIZED)report.show=SW_SHOWNORMAL;}
+    else if(workspaceWindows.contains(6))report=workspaceWindows.at(6);
+    out<<"REPORTWINDOW "<<report.exists<<' '<<report.visible<<' '<<report.show<<' '<<report.rect.left<<' '<<report.rect.top<<' '<<report.rect.right<<' '<<report.rect.bottom<<'\n';
+    out<<"ALLOWVERTICALDRAG "<<options.allowDragVertically<<'\n';
     return out.str();
 }
-void rememberWorkspace(){if(testing)return;auto path=preferenceFolder()/L"last-workspace.txt";std::filesystem::create_directories(path.parent_path());std::ofstream out(path);out<<std::quoted(utf8(workspacePath.wstring()));}
+void rememberWorkspace(){if(testing)return;promoteRecentWorkspace(recentWorkspaces,workspacePath);if(!writeRecentWorkspaces())SetWindowTextW(statusLabel,L"Could not save recent workspaces to the registry.");rebuildRecentWorkspaceMenu();auto path=preferenceFolder()/L"last-workspace.txt";std::filesystem::create_directories(path.parent_path());std::ofstream out(path);out<<std::quoted(utf8(workspacePath.wstring()));}
 std::filesystem::path chooseWorkspace(bool save){wchar_t file[32768]{};if(!workspacePath.empty())wcsncpy_s(file,workspacePath.c_str(),_TRUNCATE);OPENFILENAMEW ofn{sizeof(ofn)};ofn.hwndOwner=window;ofn.lpstrFile=file;ofn.nMaxFile=32768;ofn.lpstrFilter=L"FIGCharts workspace\0*.figworkspace\0\0";ofn.lpstrDefExt=L"figworkspace";ofn.Flags=OFN_NOCHANGEDIR|OFN_PATHMUSTEXIST|(save?OFN_OVERWRITEPROMPT:OFN_FILEMUSTEXIST);return (save?GetSaveFileNameW(&ofn):GetOpenFileNameW(&ofn))?file:L"";}
 bool saveWorkspace(bool saveAs){auto path=workspacePath;if(path.empty()||saveAs)path=chooseWorkspace(true);if(path.empty())return false;auto snapshot=workspaceSnapshot();auto temp=path;temp+=L".tmp";{std::ofstream out(temp,std::ios::binary);out<<snapshot;out.flush();if(!out)throw std::runtime_error("Could not write workspace.");}if(!MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("Could not replace workspace file.");workspacePath=path;workspaceBaseline=snapshot;rememberWorkspace();SetWindowTextW(statusLabel,L"Workspace saved.");return true;}
 bool confirmWorkspaceSave(){if(testing||restoringWorkspace||workspaceSnapshot()==workspaceBaseline)return true;int answer=MessageBoxW(window,workspacePath.empty()?L"Save this new workspace before continuing?":L"Save changes to the current workspace?",L"FIGCharts workspace",MB_YESNOCANCEL|MB_ICONQUESTION);return answer==IDNO||(answer==IDYES&&saveWorkspace());}
@@ -64,6 +70,12 @@ void loadWorkspace(const std::filesystem::path& path){
     std::vector<bool> topEnabled(pinnedFinancialRows,true);
     if(!in.eof())in>>std::ws;
     if(!in.eof()){std::string tag;if(!(in>>tag)||tag!="FINMETRICS")throw std::runtime_error("Invalid financial metrics.");for(int i=0;i<pinnedFinancialRows;++i){bool enabled;if(!(in>>enabled))throw std::runtime_error("Invalid financial metric visibility.");topEnabled[i]=enabled;}}
+    bool savedLiveMode=false;if(!in.eof())in>>std::ws;
+    if(!in.eof()){std::string tag;if(!(in>>tag>>savedLiveMode)||tag!="LIVEMODE")throw std::runtime_error("Invalid workspace Live Mode setting.");}
+    if(!in.eof())in>>std::ws;
+    if(!in.eof()){std::string tag;auto& w=positions[6];if(!(in>>tag>>w.exists>>w.visible>>w.show>>w.rect.left>>w.rect.top>>w.rect.right>>w.rect.bottom)||tag!="REPORTWINDOW"||(w.exists&&(w.rect.right<=w.rect.left||w.rect.bottom<=w.rect.top)))throw std::runtime_error("Invalid workspace signal report window.");}
+    bool allowVerticalDrag=false;if(!in.eof())in>>std::ws;
+    if(!in.eof()){std::string tag;if(!(in>>tag>>allowVerticalDrag)||tag!="ALLOWVERTICALDRAG")throw std::runtime_error("Invalid workspace vertical drag setting.");}
     if(widths[0].size()==7)widths[0].insert(widths[0].begin()+6,advanced?90:0);
     if(widths[0].size()==8)widths[0].insert(widths[0].begin(),54);
     if(widths[0].size()==9)widths[0].insert(widths[0].begin()+8,advanced?80:0);
@@ -84,9 +96,9 @@ void loadWorkspace(const std::filesystem::path& path){
         for(int i=0;i<3;++i)panelFontBold[i]=bold[i];financialTopEnabled=topEnabled;signalReportSorts=std::move(reportSorts);
         if(financialWindow)SendDlgItemMessage(financialWindow,FinAutoScroll,BM_SETCHECK,financialAutoScroll?BST_CHECKED:BST_UNCHECKED,0);
         gotoSelection=savedGoto;gotoSelectionSet=savedGotoSet;
-        p.databaseConnection=preferences.databaseConnection;p.showDatabasePerformance=preferences.showDatabasePerformance;data=std::move(loaded);currentFile=dataset;preferences=p;preferences.zoneKey=fromUtf8(zone);savedStudies=std::move(newStudies);financialConfig=std::move(newFinancial);backgroundRules=std::move(newBackground);backgroundPreview=false;signalNavigationBar=SIZE_MAX;crossVisible=false;
+        stopLiveMode();p.databaseConnection=preferences.databaseConnection;p.showDatabasePerformance=preferences.showDatabasePerformance;p.livePollSeconds=preferences.livePollSeconds;p.extendPricesAndStudies=preferences.extendPricesAndStudies;data=std::move(loaded);currentFile=dataset;preferences=p;preferences.zoneKey=fromUtf8(zone);savedStudies=std::move(newStudies);financialConfig=std::move(newFinancial);backgroundRules=std::move(newBackground);backgroundPreview=false;signalNavigationBar=SIZE_MAX;crossVisible=false;
         options.studies.clear();for(auto& name:order)for(size_t i=0;i<data.studies.size();++i)if(data.studies[i].name==name&&savedStudies.contains(name)){auto e=savedStudies[name];e.index=static_cast<int>(i);options.studies.push_back(e);break;}
-        options.first=data.time.empty()?0:std::min(first,data.time.size()-1);options.count=count;options.volume=volume;options.autoScale=autoScale;options.priceOnly=priceOnly;options.scaleMin=scaleMin;options.scaleMax=scaleMax;options.activeStudy=active>=0&&active<static_cast<int>(options.studies.size())?active:-1;
+        options.first=data.time.empty()?0:std::min(first,data.time.size()-1);options.count=count;options.volume=volume;options.autoScale=autoScale;options.priceOnly=priceOnly;options.allowDragVertically=allowVerticalDrag;options.scaleMin=scaleMin;options.scaleMax=scaleMax;options.activeStudy=active>=0&&active<static_cast<int>(options.studies.size())?active:-1;
         legendAdvanced=advanced;if(financialWindow && financialCompact)setFinancialCompact(false);financialCompact=false;pickerExpanded=false;fittedPickerOffset=0;
         refreshLoadedCalculations(indicator);rebuildStudyRows();
         options.panExtra=std::clamp(panExtra,-static_cast<double>(std::min(options.count,data.time.size()))*2.0/3.0,std::min(options.count,data.time.size())*2.0/3.0);
@@ -98,13 +110,14 @@ void loadWorkspace(const std::filesystem::path& path){
             if(positions[2].exists||p.financialLegend){showFinancial();setFinancialCompact(compact);}financialExpandedRect=expanded;
             if(positions[4].exists)showGoto();if(positions[5].exists)showBackgroundRules();
         }
+        if(positions[6].exists)showSignalReport();
         if(positions[3].exists)showSettings();preferences=p;preferences.zoneKey=fromUtf8(zone);workspaceWindows=positions;
         auto handles=workspaceHandles();for(size_t i=0;i<handles.size();++i){auto state=positions[static_cast<int>(i)];if(i==1)state.visible=p.legend&&!data.time.empty();if(i==2)state.visible=p.financialLegend&&!data.time.empty();if(!state.exists&&handles[i]&&i)ShowWindow(handles[i],SW_HIDE);else applyWorkspaceWindow(handles[i],state);}
         int n=0;for(auto list:{legendStudies,financialValues,financialSides}){if(list)for(size_t i=0;i<widths[n].size();++i)ListView_SetColumnWidth(list,static_cast<int>(i),widths[n][i]);++n;}
         if(legendStudies && options.activeStudy>=0){syncingLegend=true;ListView_SetItemState(legendStudies,options.activeStudy,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);syncingLegend=false;}
         applyPanelFont(legendWindow,0);applyPanelFont(financialWindow,1);applyPanelFont(signalReportWindow,2);
         signalReportWidths=std::move(reportWidths);applySignalReportWidths();
-        layoutLegend();if(financialWindow)layoutFinancial();applyTheme();if(data.time.empty()){clearImage();chart.reset();chartPanels.clear();}redraw();invalidateChart();SetWindowTextW(window,(L"FIGCharts - "+path.filename().wstring()).c_str());workspacePath=std::filesystem::absolute(path);workspaceBaseline=workspaceSnapshot();rememberWorkspace();restoringWorkspace=false;saveStudies();saveAppPreferences();
+        layoutLegend();if(financialWindow)layoutFinancial();applyTheme();if(data.time.empty()){clearImage();chart.reset();chartPanels.clear();}redraw();invalidateChart();SetWindowTextW(window,(L"FIGCharts - "+path.filename().wstring()).c_str());workspacePath=std::filesystem::absolute(path);restoreLiveMode(savedLiveMode);syncToolbar();workspaceBaseline=workspaceSnapshot();rememberWorkspace();restoringWorkspace=false;saveStudies();saveAppPreferences();
     }catch(...){restoringWorkspace=false;throw;}
 }
 void loadLastWorkspace(){auto path=preferenceFolder()/L"last-workspace.txt";std::ifstream in(path);std::string last;if((in>>std::quoted(last)) && !last.empty())try{loadWorkspace(fromUtf8(last));}catch(const std::exception& e){error(e);}workspaceBaseline=workspaceSnapshot();}
@@ -115,7 +128,7 @@ void newWorkspace(){
     for(HWND h:{legendWindow,financialWindow,settingsWindow,gotoWindow,backgroundWindow})if(h)DestroyWindow(h);
     legendWindow=legendText=legendStudies=legendPrices=legendVolume=studyPicker=pickerList=cellEditor=nullptr;
     financialWindow=financialValues=financialSummary=financialSides=settingsWindow=gotoWindow=datePicker=timePicker=backgroundWindow=backgroundList=backgroundTree=nullptr;
-    auto connection=preferences.databaseConnection;auto showPerformance=preferences.showDatabasePerformance;data={};options={};preferences={};preferences.databaseConnection=connection;preferences.showDatabasePerformance=showPerformance;currentFile.clear();savedStudies.clear();financialConfig={};financialResult={};signalCsvPath.clear();for(auto& size:panelFontSizes)size=9;
+    stopLiveMode();auto connection=preferences.databaseConnection;auto showPerformance=preferences.showDatabasePerformance;auto pollSeconds=preferences.livePollSeconds;auto extend=preferences.extendPricesAndStudies;data={};options={};preferences={};preferences.databaseConnection=connection;preferences.showDatabasePerformance=showPerformance;preferences.livePollSeconds=pollSeconds;preferences.extendPricesAndStudies=extend;currentFile.clear();savedStudies.clear();financialConfig={};financialResult={};signalCsvPath.clear();for(auto& size:panelFontSizes)size=9;
     for(auto& bold:panelFontBold)bold=false;financialTopEnabled.assign(pinnedFinancialRows,true);signalReportSorts={{8,true}};
     applyPanelFont(legendWindow,0);applyPanelFont(financialWindow,1);applyPanelFont(signalReportWindow,2);
     backgroundRules.clear();backgroundCache.clear();backgroundDraft.clear();backgroundPaths.clear();backgroundRuleIndex=backgroundNodeIndex=-1;backgroundSync=backgroundPreview=false;

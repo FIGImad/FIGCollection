@@ -3,6 +3,8 @@
     public class HistoricalDataRequest
     {
         public TickerInfo Ticker { get; set; } = new ();
+        // Optional precise contract identity for embedded market-data adapters.
+        public InstrumentLookupRequest? Instrument { get; set; }
         public string IntervalId { get; set; } = "1D";
         public string Duration { get; set; } = "1M";
         public int NumBars { get; set; } = 0;

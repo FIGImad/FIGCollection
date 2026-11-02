@@ -53,6 +53,7 @@
     <ClCompile Include="src\CsvData.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="src\RecentWorkspaces.h" />
     <ClInclude Include="src\CsvData.h" />
     <ClInclude Include="src\DatabaseData.h" />
     <ClInclude Include="src\StudyValueCodec.h" />

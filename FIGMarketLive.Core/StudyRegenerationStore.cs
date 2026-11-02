@@ -31,11 +31,11 @@ public sealed class StudyRegenerationStore(string connectionString)
         await using var c=new SqlConnection(connectionString);await c.OpenAsync(ct);await using var cmd=new SqlCommand("UPDATE dbo.StudyRegeneration SET Status=@Status,Message=@Message,UpdatedAt=SYSUTCDATETIME() WHERE StudyColId=@Id",c);
         cmd.Parameters.AddWithValue("@Id",id);cmd.Parameters.AddWithValue("@Status",status);cmd.Parameters.AddWithValue("@Message",message.Length>2000?message[..2000]:message);await cmd.ExecuteNonQueryAsync(ct);
     }
-    public Task PublishAsync(CollectionMonitor monitor,CheckpointReplayResult batch,IReadOnlyList<PriceDataRS> raw,long from,long to,int total,byte[] prefixHash,bool reset,CancellationToken ct,bool beginRun=true,long? previous=null,bool validatePrices=true,bool direct=false,bool overridesOnly=false)
-        =>SqlDeadlockRetry.ExecuteAsync(token=>PublishAttemptAsync(monitor,batch,raw,from,to,total,prefixHash,reset,token,beginRun,previous,validatePrices,direct,overridesOnly),ct,
+    public Task PublishAsync(CollectionMonitor monitor,CheckpointReplayResult batch,IReadOnlyList<PriceDataRS> raw,long from,long to,int total,byte[] prefixHash,bool reset,CancellationToken ct,bool beginRun=true,long? previous=null,bool validatePrices=true,bool direct=false)
+        =>SqlDeadlockRetry.ExecuteAsync(token=>PublishAttemptAsync(monitor,batch,raw,from,to,total,prefixHash,reset,token,beginRun,previous,validatePrices,direct),ct,
             (attempt,delay)=>DeadlockRetrying?.Invoke(attempt,delay));
 
-    private async Task PublishAttemptAsync(CollectionMonitor monitor,CheckpointReplayResult batch,IReadOnlyList<PriceDataRS> raw,long from,long to,int total,byte[] prefixHash,bool reset,CancellationToken ct,bool beginRun,long? previous,bool validatePrices,bool direct,bool overridesOnly)
+    private async Task PublishAttemptAsync(CollectionMonitor monitor,CheckpointReplayResult batch,IReadOnlyList<PriceDataRS> raw,long from,long to,int total,byte[] prefixHash,bool reset,CancellationToken ct,bool beginRun,long? previous,bool validatePrices,bool direct)
     {
         using var timing=new StudyWriteProfiler(monitor.StudyCol.Id,batch.Bars.Count,batch.Checkpoints.Count,m=>WriteMeasured?.Invoke(m));
         await using var c=new SqlConnection(connectionString);using(timing.Stage("Open connection"))await c.OpenAsync(ct);await using var tx=(SqlTransaction)await c.BeginTransactionAsync(IsolationLevel.Serializable,ct);
@@ -45,12 +45,12 @@ public sealed class StudyRegenerationStore(string connectionString)
         else
         {
         using(timing.Stage("Create staging tables"))
-        await using(var create=new SqlCommand((validatePrices?"SELECT TOP(0) CONVERT(int,Id) AS Id,RawTime,[Open],High,Low,[Close],Volume INTO #Raw FROM dbo.PriceData; ":"")+"SELECT TOP(0) RawTime,[Open],High,Low,[Close],Volume,Studies,StudiesOverride INTO #Bars FROM dbo.StudyHistory;",c,tx))await create.ExecuteNonQueryAsync(ct);
+        await using(var create=new SqlCommand((validatePrices?"SELECT TOP(0) CONVERT(int,Id) AS Id,RawTime,[Open],High,Low,[Close],Volume INTO #Raw FROM dbo.PriceData; ":"")+"SELECT TOP(0) RawTime,[Open],High,Low,[Close],Volume,Studies INTO #Bars FROM dbo.StudyHistory;",c,tx))await create.ExecuteNonQueryAsync(ct);
         DataTable Table(bool source)
-        {var t=new DataTable();if(source)t.Columns.Add("Id",typeof(int));t.Columns.Add("RawTime",typeof(long));foreach(var name in new[]{"Open","High","Low","Close"})t.Columns.Add(name,typeof(decimal));t.Columns.Add("Volume",typeof(int));if(!source){t.Columns.Add("Studies",typeof(byte[]));t.Columns.Add("StudiesOverride",typeof(byte[]));}return t;}
+        {var t=new DataTable();if(source)t.Columns.Add("Id",typeof(int));t.Columns.Add("RawTime",typeof(long));foreach(var name in new[]{"Open","High","Low","Close"})t.Columns.Add(name,typeof(decimal));t.Columns.Add("Volume",typeof(int));if(!source){t.Columns.Add("Studies",typeof(byte[]));}return t;}
         using var rawTable=Table(true);using var bars=Table(false);
         using(timing.Stage("Build staging buffers"))
-        {foreach(var p in raw)rawTable.Rows.Add(p.Id,p.RawTime,p.Open,p.High,p.Low,p.Close,p.Volume);foreach(var b in batch.Bars){var p=b.Price;bars.Rows.Add(p.RawTime,p.Open,p.High,p.Low,p.Close,p.Volume,b.Studies,(object?)b.StudiesOverride??DBNull.Value);}}
+        {foreach(var p in raw)rawTable.Rows.Add(p.Id,p.RawTime,p.Open,p.High,p.Low,p.Close,p.Volume);foreach(var b in batch.Bars){var p=b.Price;bars.Rows.Add(p.RawTime,p.Open,p.High,p.Low,p.Close,p.Volume,b.Studies);}}
         foreach(var (table,name) in new[]{(rawTable,"#Raw"),(bars,"#Bars")})
         {if(name=="#Raw"&&!validatePrices)continue;using var stage=timing.Stage(name=="#Raw"?"Bulk source prices":"Bulk study results");using var copy=new SqlBulkCopy(c,SqlBulkCopyOptions.Default,tx){DestinationTableName=name,BulkCopyTimeout=new SqlConnectionStringBuilder(connectionString).CommandTimeout};foreach(DataColumn column in table.Columns)copy.ColumnMappings.Add(column.ColumnName,column.ColumnName);await copy.WriteToServerAsync(table,ct);}
         if(validatePrices)
@@ -75,33 +75,18 @@ public sealed class StudyRegenerationStore(string connectionString)
         using(timing.Stage("Checkpoint reset"))
         await using(var cmd=new SqlCommand("UPDATE dbo.StudyHistory SET CheckpointState=NULL,CheckpointSavedAt=NULL,MarketLivePrefixCount=NULL,MarketLivePrefixHash=NULL WHERE StudyColId=@Id AND CheckpointState IS NOT NULL",c,tx))
         {cmd.Parameters.AddWithValue("@Id",monitor.StudyCol.Id);await cmd.ExecuteNonQueryAsync(ct);}
-        if(overridesOnly)
-        {
-            using var stage=timing.Stage("StudyHistory overrides update");
-            await using var update=new SqlCommand("""
-                IF EXISTS(SELECT 1 FROM #Bars b LEFT JOIN dbo.StudyHistory h WITH(UPDLOCK,HOLDLOCK) ON h.StudyColId=@Id AND h.RawTime=b.RawTime
-                    WHERE h.Id IS NULL OR h.StudiesOverride IS NULL OR h.StudiesBaseDefinitionHash IS NULL OR h.StudiesBaseDefinitionHash<>@BaseDefinition OR h.Studies<>b.Studies OR h.[Open]<>b.[Open] OR h.High<>b.High OR h.Low<>b.Low OR h.[Close]<>b.[Close] OR h.Volume<>b.Volume)
-                    THROW 51142,'Base studies changed during override regeneration. Restart to reconcile.',1;
-                UPDATE h SET StudiesOverride=b.StudiesOverride,CheckpointState=NULL,CheckpointSavedAt=NULL,MarketLivePrefixCount=NULL,MarketLivePrefixHash=NULL,MarketLiveDefinitionHash=@Definition
-                    FROM dbo.StudyHistory h JOIN #Bars b ON b.RawTime=h.RawTime WHERE h.StudyColId=@Id;
-                """,c,tx);
-            update.Parameters.AddWithValue("@Id",monitor.StudyCol.Id);update.Parameters.AddWithValue("@Definition",batch.DefinitionHash);update.Parameters.AddWithValue("@BaseDefinition",CheckpointReplay.DefinitionHash(SqlMonitorLoader.Identity(monitor)));await update.ExecuteNonQueryAsync(ct);
-        }
-        else
-        {
         using(timing.Stage("StudyHistory outputs upsert"))
         await using(var cmd=new SqlCommand("""
-            UPDATE b SET [Open]=s.[Open],High=s.High,Low=s.Low,[Close]=s.[Close],Volume=s.Volume,Studies=s.Studies,StudiesOverride=s.StudiesOverride,StudiesBaseDefinitionHash=@BaseDefinition,
+            UPDATE b SET [Open]=s.[Open],High=s.High,Low=s.Low,[Close]=s.[Close],Volume=s.Volume,Studies=s.Studies,
                 CheckpointState=NULL,CheckpointSavedAt=NULL,MarketLivePrefixCount=NULL,MarketLivePrefixHash=NULL,MarketLiveDefinitionHash=@Definition
                 FROM dbo.StudyHistory b JOIN #Bars s ON s.RawTime=b.RawTime WHERE b.StudyColId=@Id AND
                     (b.CheckpointState IS NOT NULL OR b.CheckpointSavedAt IS NOT NULL OR EXISTS(
-                    SELECT b.[Open],b.High,b.Low,b.[Close],b.Volume,b.Studies,b.StudiesOverride,b.MarketLiveDefinitionHash,b.StudiesBaseDefinitionHash EXCEPT SELECT s.[Open],s.High,s.Low,s.[Close],s.Volume,s.Studies,s.StudiesOverride,@Definition,@BaseDefinition));
-            INSERT dbo.StudyHistory(StudyColId,RawTime,[Open],High,Low,[Close],Volume,Studies,StudiesOverride,MarketLiveDefinitionHash,StudiesBaseDefinitionHash)
-                SELECT @Id,s.RawTime,s.[Open],s.High,s.Low,s.[Close],s.Volume,s.Studies,s.StudiesOverride,@Definition,@BaseDefinition FROM #Bars s
+                    SELECT b.[Open],b.High,b.Low,b.[Close],b.Volume,b.Studies,b.MarketLiveDefinitionHash EXCEPT SELECT s.[Open],s.High,s.Low,s.[Close],s.Volume,s.Studies,@Definition));
+            INSERT dbo.StudyHistory(StudyColId,RawTime,[Open],High,Low,[Close],Volume,Studies,MarketLiveDefinitionHash)
+                SELECT @Id,s.RawTime,s.[Open],s.High,s.Low,s.[Close],s.Volume,s.Studies,@Definition FROM #Bars s
                 WHERE NOT EXISTS(SELECT 1 FROM dbo.StudyHistory b WHERE b.StudyColId=@Id AND b.RawTime=s.RawTime);
             """,c,tx))
-        {cmd.Parameters.AddWithValue("@Id",monitor.StudyCol.Id);cmd.Parameters.AddWithValue("@Definition",batch.DefinitionHash);cmd.Parameters.AddWithValue("@BaseDefinition",CheckpointReplay.DefinitionHash(SqlMonitorLoader.Identity(monitor)));await cmd.ExecuteNonQueryAsync(ct);}
-        }
+        {cmd.Parameters.AddWithValue("@Id",monitor.StudyCol.Id);cmd.Parameters.AddWithValue("@Definition",batch.DefinitionHash);await cmd.ExecuteNonQueryAsync(ct);}
         await MarketLiveCheckpointStore.SaveAsync(c,tx,monitor.StudyCol.Id,batch,batch.Bars[0].Price.RawTime,ct,timing,true,beginRun&&!reset,previous);
         }
         using(timing.Stage("Progress upsert"))
@@ -146,15 +131,14 @@ public sealed class StudyRegenerationStore(string connectionString)
         }
         using var table=new DataTable();table.Columns.Add("StudyColId",typeof(int));table.Columns.Add("RawTime",typeof(long));
         foreach(string name in new[]{"Open","High","Low","Close"})table.Columns.Add(name,typeof(decimal));
-        table.Columns.Add("Volume",typeof(int));table.Columns.Add("Studies",typeof(byte[])); table.Columns.Add("StudiesOverride",typeof(byte[]));table.Columns.Add("MarketLiveDefinitionHash",typeof(byte[]));table.Columns.Add("StudiesBaseDefinitionHash",typeof(byte[]));
+        table.Columns.Add("Volume",typeof(int));table.Columns.Add("Studies",typeof(byte[])); table.Columns.Add("MarketLiveDefinitionHash",typeof(byte[]));
         table.Columns.Add("CheckpointState",typeof(string));table.Columns.Add("CheckpointSavedAt",typeof(DateTime));table.Columns.Add("MarketLivePrefixCount",typeof(int));table.Columns.Add("MarketLivePrefixHash",typeof(byte[]));
         using(timing.Stage("Build direct buffers"))
         {
             var checkpoints=batch.Checkpoints.ToDictionary(p=>p.Payload.RawTime);var saved=DateTime.UtcNow;
-            var baseDefinition=CheckpointReplay.DefinitionHash(SqlMonitorLoader.Identity(monitor));
             foreach(var b in batch.Bars)
             {
-                var p=b.Price;var row=table.Rows.Add(monitor.StudyCol.Id,p.RawTime,p.Open,p.High,p.Low,p.Close,p.Volume,b.Studies,(object?)b.StudiesOverride??DBNull.Value,batch.DefinitionHash,baseDefinition);
+                var p=b.Price;var row=table.Rows.Add(monitor.StudyCol.Id,p.RawTime,p.Open,p.High,p.Low,p.Close,p.Volume,b.Studies,batch.DefinitionHash);
                 if(checkpoints.Remove(p.RawTime,out var checkpoint))
                 {row["CheckpointState"]=checkpoint.Payload.Json;row["CheckpointSavedAt"]=saved;row["MarketLivePrefixCount"]=checkpoint.Count;row["MarketLivePrefixHash"]=checkpoint.PrefixHash;}
             }

@@ -13,6 +13,7 @@
     <ClInclude Include="src\DatabaseData.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="src\StudyValueCodec.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="src\StudyValueCodecTests.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\RecentWorkspaces.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="src\CsvData.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="src\DemoOverlay.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="src\FigDataReader.h"><Filter>Header Files</Filter></ClInclude>

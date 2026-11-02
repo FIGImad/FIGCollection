@@ -2,7 +2,8 @@
 namespace figcharts {
 inline void testStudyCodec(){
  if(databaseHistoryQuery(10000).find(L"TOP (10000)")==std::wstring::npos||databaseHistoryQuery(10000).find(L"ORDER BY RawTime DESC")==std::wstring::npos||databaseHistoryQuery(0).find(L"TOP")!=std::wstring::npos)throw std::runtime_error("Database history query regression.");
- if(databaseHistoryQuery(0).find(L"Volume,Studies,StudiesOverride FROM")==std::wstring::npos)throw std::runtime_error("Database query must fetch base studies and overrides.");
+ if(databaseHistoryQuery(0).find(L"Volume,Studies FROM")==std::wstring::npos||databaseHistoryQuery(0).find(L"StudiesOverride")!=std::wstring::npos)throw std::runtime_error("Database query must fetch only Studies.");
+ {auto connection=databaseConnectionString(L"FIGAutoTrader",L"FIGMarketLive",L"demo",L"test;pass}word");auto fields=odbcFields(connection);if(fields[L"DSN"]!=L"FIGAutoTrader"||fields[L"DATABASE"]!=L"FIGMarketLive"||fields[L"UID"]!=L"demo"||fields[L"PWD"]!=L"test;pass}word"||maskedDatabaseConnection(connection).find(L"test;pass")!=std::wstring::npos)throw std::runtime_error("ODBC builder escaping/masking regression.");}
  using Bytes=std::vector<unsigned char>;auto require=[](bool ok){if(!ok)throw std::runtime_error("FIGS regression failed.");};
  Bytes empty{'F','I','G','S',1,0,0,0,0,0};require(decodeFIGS(empty).empty());
  auto word=[](Bytes& b,uint64_t v,int n){for(int i=0;i<n;++i)b.push_back(static_cast<unsigned char>(v>>(8*i)));};
@@ -33,6 +34,18 @@ inline void testStudyCodec(){
  b=empty;b[6]=1;entry(b,"x",2);word(b,0,8);word(b,0,4);word(b,1,4);bad(b);
  b=empty;b[6]=1;entry(b,"x",2);word(b,0,8);word(b,0,4);word(b,29<<16,4);bad(b);
  bad(Bytes(16*1024*1024+1,0));
+}
+inline void testDatabaseTail(){
+ auto require=[](bool ok){if(!ok)throw std::runtime_error("Live database tail regression.");};
+ CsvData data;data.time={10,20};data.open={1,2};data.high={3,4};data.low={0,1};data.close={2,3};data.volume={10,20};data.studies={{"A",{1,2}},{"B",{3,4}}};
+ CsvData next;next.time={20,30};next.open={2,3};next.high={4,5};next.low={1,2};next.close={3.5,4};next.volume={25,30};next.studies={{"A",{NAN,7}},{"New",{9,10}}};
+ require(mergeDatabaseTail(data,next));require(data.time==std::vector<double>({10,20,30})&&data.close[1]==3.5&&data.volume[1]==25&&std::isnan(data.studies[0].values[1])&&data.studies[0].values[2]==7&&std::isnan(data.studies[1].values[1])&&std::isnan(data.studies[2].values[0]));
+ require(!mergeDatabaseTail(data,next));require(!mergeDatabaseTail(data,CsvData{}));
+ next.time={40};next.open={3};next.high={5};next.low={2};next.close={4};next.volume={40};next.studies={{"A",{8}}};require(mergeDatabaseTail(data,next));require(data.time.size()==4&&data.time[2]==30&&data.time[3]==40);
+ // A long pause/disconnection returns the prior last bar plus ALL newer rows.
+ CsvData catchup;for(int i=0;i<=5000;++i){catchup.time.push_back(40+i*60);catchup.open.push_back(3);catchup.high.push_back(5);catchup.low.push_back(2);catchup.close.push_back(4);catchup.volume.push_back(100+i);}catchup.studies={{"A",std::vector<double>(5001,9)}};
+ require(mergeDatabaseTail(data,catchup));require(data.time.size()==5004&&data.time[3]==40&&data.volume[3]==100&&data.time.back()==300040&&data.studies[0].values.back()==9);require(!mergeDatabaseTail(data,catchup));
+ std::vector<std::filesystem::path> recent;for(int i=0;i<12;++i)promoteRecentWorkspace(recent,L"test"+std::to_wstring(i)+L".figworkspace");require(recent.size()==10&&recent.front().filename()==L"test11.figworkspace");promoteRecentWorkspace(recent,L"TEST5.figworkspace");require(recent.size()==10&&recent.front().filename()==L"TEST5.figworkspace");
 }
 inline void benchmarkStudyDecode(const std::filesystem::path& output){
  std::vector<unsigned char> payload{'F','I','G','S',1,0,64,0,0,0};

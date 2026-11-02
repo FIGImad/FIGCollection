@@ -31,7 +31,7 @@ public sealed class DatabaseSetupService(string connectionString)
         ["Event"]=["Id","EventType","EventId","Message","TimeStamp"],
         ["StudyCol"]=["Id","TickerId","IntervalId","ColType","OrderSeq","ColParams","Enabled"],
         ["ColType"]=["Type","DLLName","Description"],
-        ["StudyHistory"]=["Id","StudyColId","RawTime","Open","High","Low","Close","Volume","Studies","StudiesOverride","StudiesBaseDefinitionHash","CheckpointState","CheckpointSavedAt","MarketLiveDefinitionHash","MarketLivePrefixHash","MarketLivePrefixCount"]
+        ["StudyHistory"]=["Id","StudyColId","RawTime","Open","High","Low","Close","Volume","Studies","CheckpointState","CheckpointSavedAt","MarketLiveDefinitionHash","MarketLivePrefixHash","MarketLivePrefixCount"]
     };
 
     public async Task<DatabaseCheck> CheckAsync(CancellationToken ct)
@@ -72,8 +72,6 @@ public sealed class DatabaseSetupService(string connectionString)
         if(columns.ContainsKey("BarStudy.Studies"))problems.Add("Legacy BarStudy still exists. Run database setup to consolidate study storage.");
         if(columns.TryGetValue("StudyHistory.Studies",out var studies) && (studies.Type!="varbinary" || studies.Length!=-1))
             problems.Add("StudyHistory.Studies must be varbinary(max); run database setup to migrate JSON storage.");
-        if(columns.TryGetValue("StudyHistory.StudiesOverride",out var overlay) && (overlay.Type!="varbinary" || overlay.Length!=-1))
-            problems.Add("StudyHistory.StudiesOverride must be varbinary(max).");
         foreach(var table in new[]{"PriceData","StudyHistory"})
         {
             if(columns.TryGetValue(table+".RawTime",out var time) && time.Type is not ("int" or "bigint")) problems.Add($"{table}.RawTime must be int or bigint.");

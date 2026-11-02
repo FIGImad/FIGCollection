@@ -15,6 +15,7 @@ public sealed class MarketLiveCheckpointStore(string connectionString)
         using var reader=new StreamReader(stream);string sql=await reader.ReadToEndAsync(ct);
         await using var c=new SqlConnection(connectionString);await c.OpenAsync(ct);await using var cmd=new SqlCommand(sql,c){CommandTimeout=new SqlConnectionStringBuilder(connectionString).CommandTimeout};await cmd.ExecuteNonQueryAsync(ct);
         await StudyHistoryBinaryMigration.MigrateAsync(connectionString,ct);
+        await StudyHistorySinglePayloadMigration.MigrateAsync(connectionString,ct);
     }
     public async Task<StudyRecoverySnapshot> ReadRecoveryAsync(int studyColId,byte[] definition,CancellationToken ct)
     {

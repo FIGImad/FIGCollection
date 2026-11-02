@@ -432,7 +432,7 @@ void showStudyPicker() {
         child(L"STATIC",L"",PickerSearchFrame,12,38,contentWidth,26,WS_BORDER);
         auto search=child(L"EDIT",L"",PickerSearch,17,44,contentWidth-36,14,ES_AUTOHSCROLL|WS_TABSTOP);
         SendMessageW(search,EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(L"Search studies..."));
-        SendMessage(search,EM_SETLIMITTEXT,511,0);SendMessage(search,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,0);
+        SetPropW(search,L"FIGCharts.BorderlessEdit",reinterpret_cast<HANDLE>(1));SendMessage(search,EM_SETLIMITTEXT,511,0);SendMessage(search,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,0);
         auto clear=child(L"BUTTON",L"Clear search",PickerClear,client.right-38,40,24,22,WS_TABSTOP);
         SetPropW(clear,L"FIGCharts.ClearSearch",reinterpret_cast<HANDLE>(1));
         pickerList = child(L"LISTBOX", L"", PickerList, 12, 38, contentWidth, 310, LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP);

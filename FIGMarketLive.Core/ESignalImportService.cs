@@ -47,7 +47,7 @@ public sealed class ESignalImportService(string connectionString)
         return last>state.Last!.Value?PriceImportAction.Upsert:PriceImportAction.NoChange;
     }
 
-    public async Task<PriceImportPlan> PreviewAsync(int tickerId,ESignalPrices file,CancellationToken ct)
+    public async Task<PriceImportPlan> PreviewAsync(int tickerId,ESignalPrices file,CancellationToken ct,string? requiredIntervalId=null)
     {
         await using var c=new SqlConnection(connectionString);await c.OpenAsync(ct);
         await using var tx=(SqlTransaction)await c.BeginTransactionAsync(IsolationLevel.Serializable,ct);
@@ -55,10 +55,11 @@ public sealed class ESignalImportService(string connectionString)
         await using(var cmd=new SqlCommand("SELECT Symbol FROM dbo.Ticker WHERE Id=@Id",c,tx))
         {cmd.Parameters.AddWithValue("@Id",tickerId);symbol=await cmd.ExecuteScalarAsync(ct) as string??throw new InvalidDataException("Select an existing ticker.");}
         string intervalId,name;
-        await using(var cmd=new SqlCommand("SELECT TOP(1) Id,Name FROM dbo.Interval WHERE IntervalLen=@Seconds ORDER BY Seq,Id",c,tx))
+        await using(var cmd=new SqlCommand("SELECT TOP(1) Id,Name FROM dbo.Interval WHERE IntervalLen=@Seconds AND (@RequiredInterval IS NULL OR Id=@RequiredInterval) ORDER BY Seq,Id",c,tx))
         {
+            cmd.Parameters.AddWithValue("@RequiredInterval",(object?)requiredIntervalId??DBNull.Value);
             cmd.Parameters.AddWithValue("@Seconds",file.IntervalSeconds);await using var r=await cmd.ExecuteReaderAsync(ct);
-            if(!await r.ReadAsync(ct))throw new InvalidDataException($"Detected {file.IntervalSeconds}-second bars, but no matching interval is defined in SQL.");
+            if(!await r.ReadAsync(ct))throw new InvalidDataException($"Detected {file.IntervalSeconds}-second bars, but the interval does not match the selected dataset or no matching interval is defined in SQL.");
             intervalId=r.GetString(0);name=r.GetString(1);
         }
         int? id=await FindDataSetAsync(c,tx,tickerId,intervalId,ct);

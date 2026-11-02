@@ -1,4 +1,4 @@
-﻿using Microsoft.Data.SqlClient;
+using Microsoft.Data.SqlClient;
 using FIGCommon.DataAccess;
 using FIGCommon.Utilities;
 
@@ -87,24 +87,12 @@ namespace FIGCommon.Models
                 Studies = ""
             };
             var stored=reader.GetValue(nSeq);
-            byte[]? overlay=null;
-            for(int i=nSeq+1;i<reader.FieldCount;i++)
-                if(reader.GetName(i).Equals("StudiesOverride",StringComparison.OrdinalIgnoreCase)&&!reader.IsDBNull(i))overlay=(byte[])reader[i];
             if(stored is byte[] binary)
             {
-                rec.rawStudies=StudyValueCodec.Merge(binary,overlay);
+                rec.rawStudies=StudyValueCodec.Decode(binary);
                 rec.Studies=Newtonsoft.Json.JsonConvert.SerializeObject(rec.rawStudies);
             }
-            else
-            {
-                rec.Studies=stored is string json?json:"";
-                if(overlay is not null)
-                {
-                    rec.rawStudies=Newtonsoft.Json.JsonConvert.DeserializeObject<Dictionary<string,object?>>(rec.Studies)??new();
-                    foreach(var value in StudyValueCodec.Decode(overlay))rec.rawStudies[value.Key]=value.Value;
-                    rec.Studies=Newtonsoft.Json.JsonConvert.SerializeObject(rec.rawStudies);
-                }
-            }
+            else rec.Studies=stored is string json?json:"";
             return rec;
         }
 

@@ -7,6 +7,8 @@ public sealed class MarketLiveSettings
     public string ConnectionString { get; set; } = "";
     public string PluginPath { get; set; } = "Plugins";
     public int PollSeconds { get; set; } = 60;
+    public bool CompactLog { get; set; } = true;
+    public int PriceReconciliationSeconds { get; set; } = 300;
     public int StudySqlTimeoutSeconds { get; set; } = 360;
     public int StudyBatchSize { get; set; } = 1000;
     public string StudyConnectionString()=>new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(ConnectionString){CommandTimeout=StudySqlTimeoutSeconds}.ConnectionString;
@@ -27,6 +29,7 @@ public sealed class MarketLiveSettings
     {
         if (string.IsNullOrWhiteSpace(ConnectionString)) throw new InvalidDataException("ConnectionString is required.");
         if (PollSeconds < 1 || PollSeconds > 86400) throw new InvalidDataException("PollSeconds must be between 1 and 86400 seconds.");
+        if(PriceReconciliationSeconds<1||PriceReconciliationSeconds>86400)throw new InvalidDataException("Price reconciliation must be 1–86400 seconds.");
         if(StudySqlTimeoutSeconds<1||StudySqlTimeoutSeconds>86400)throw new InvalidDataException("Study SQL timeout must be 1–86400 seconds.");
         if(StudyBatchSize<1||StudyBatchSize>100000)throw new InvalidDataException("Study batch size must be 1–100000 records.");
         if (CheckpointEveryBars < 1) throw new InvalidDataException("CheckpointEveryBars must be positive.");

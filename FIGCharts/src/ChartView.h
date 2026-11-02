@@ -21,9 +21,10 @@ struct ChartOptions {
     int activeStudy = -1;
     ChartType type = ChartType::OHLC;
     bool volume = false;
-    bool autoScale=true, priceOnly=true;
+    bool autoScale=true, priceOnly=true, allowDragVertically=false;
     double scaleMin=0, scaleMax=1;
     double panExtra=0;
+    double latestClose=std::numeric_limits<double>::quiet_NaN();
     int signalStudy = -1;
     std::vector<ClosedSignal> signalLabels;
     std::vector<int> backgroundColors;
@@ -37,7 +38,7 @@ inline std::unique_ptr<FinanceChart> render(const CsvData& data, const ChartOpti
     const size_t first = options.first, count = std::min(options.count, data.time.size() - first);
     size_t stride = displayStride(count, width);
     if (stride > 1) {
-        CsvData compact; ChartOptions view = options; view.first = 0; view.backgroundColors.clear();
+        CsvData compact; ChartOptions view = options;view.latestClose=std::isfinite(options.latestClose)?options.latestClose:data.close.back(); view.first = 0; view.backgroundColors.clear();
         // Keep OHLC extrema and summed volume; studies use the last source value in each bucket.
         for (auto& entry : view.studies) {
             int original = entry.index; entry.index = static_cast<int>(compact.studies.size());
@@ -178,6 +179,15 @@ inline std::unique_ptr<FinanceChart> render(const CsvData& data, const ChartOpti
             int labelX=std::clamp(x,area->getLeftX()+24,area->getLeftX()+area->getWidth()-24);
             main->addText(labelX,area->getTopY()+5+lane*15,label.c_str(),"Arial Bold",9,mark.pnl>=0?0x90ee90:0xff4545,Chart::TopCenter);
         }
+    }
+    // Keep the most recent source close independent of the visible window,
+    // crosshair, and overview aggregation. Clamp only the box when off scale.
+    double latest=std::isfinite(options.latestClose)?options.latestClose:data.close.back();
+    if(std::isfinite(latest)){
+        main->layout();auto area=main->getPlotArea();int y=std::clamp(main->getYCoor(latest),area->getTopY()+10,area->getTopY()+area->getHeight()-10);
+        char price[64];sprintf_s(price,"%.2f",latest);
+        auto box=main->addText(area->getLeftX()+area->getWidth()+2,y,price,"Arial Bold",9,0xffffff,Chart::Left);
+        box->setBackground(0x197c68,0x197c68);box->setMargin(4,4,3,3);
     }
     return chart;
 }

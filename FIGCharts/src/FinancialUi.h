@@ -40,7 +40,7 @@ std::vector<double> financialSideRows;
 enum class FinancialMetric { Number, TotalBars, AllFrequency, SideFrequency, SideClosed, SideWinLoss };
 struct FinancialRow {std::wstring name;FinancialMetric metric=FinancialMetric::Number;double FinancialBar::*member=nullptr;double side=0;size_t cachedBar=SIZE_MAX;std::wstring cachedValue;};
 std::vector<FinancialRow> financialRows;
-bool financialRowsDirty=true;
+bool financialRowsDirty=true,financialLiveRowsPending=false;
 size_t financialDisplayBar=SIZE_MAX;
 size_t financialFormattedCells=0; // Regression instrumentation: only requested cells are formatted.
 
@@ -84,6 +84,7 @@ void updateFinancial() {
     if(!financialValues || (!testing && !IsWindowVisible(financialWindow)))return;
     size_t bar=selectedBar();if(financialResult.bars.empty() || bar>=financialResult.bars.size())return;
     bool changed=financialDisplayBar!=bar;financialDisplayBar=bar;
+    if(changed&&financialLiveRowsPending){financialRowsDirty=true;financialLiveRowsPending=false;rebuildFinancial();}
     if(financialRowsDirty){
         financialRows.clear();financialRowColors.clear();financialSideMetricRows.clear();financialScrolledSide=std::numeric_limits<double>::quiet_NaN();
         auto add=[&](std::wstring name,FinancialMetric metric,double FinancialBar::*member,int color=0xff8585,double side=0){financialRows.push_back({std::move(name),metric,member,side,SIZE_MAX,{}});financialRowColors.push_back(color);};
@@ -123,9 +124,19 @@ void updateFinancial() {
     // Owner-data list requests values only for the rows it paints, including newly scrolled rows.
     InvalidateRect(financialSummary,nullptr,FALSE);InvalidateRect(financialValues,nullptr,FALSE);
 }
-void refreshFinancialData() {
+void refreshFinancialData(bool live,size_t changedFrom) {
+    std::vector<double> oldSides;for(auto& [side,points]:financialResult.sides)oldSides.push_back(side);
     signalNavigationBar=SIZE_MAX;financialResult=calculateFinancial(data,financialConfig);
     options.signalStudy=financialResult.studyIndex; options.signalStyles=financialConfig.sides;
+    if(live){
+        std::vector<double> newSides;for(auto& [side,points]:financialResult.sides)newSides.push_back(side);
+        bool schemaChanged=oldSides!=newSides;
+        if(selectedBar()<changedFrom){financialLiveRowsPending=financialLiveRowsPending||schemaChanged;return;}
+        financialRowsDirty=financialRowsDirty||schemaChanged||financialLiveRowsPending;financialLiveRowsPending=false;
+        for(auto& row:financialRows)row.cachedBar=SIZE_MAX;
+        financialDisplayBar=SIZE_MAX;if(schemaChanged)rebuildFinancial();updateFinancial();return;
+    }
+    financialLiveRowsPending=false;
     financialRowsDirty=true;financialDisplayBar=SIZE_MAX;financialRows.clear();financialRowColors.clear();
     if(financialValues) ListView_SetItemCountEx(financialValues,0,0);if(financialSummary)ListView_SetItemCountEx(financialSummary,0,0);
     if(financialSides) rebuildFinancial();

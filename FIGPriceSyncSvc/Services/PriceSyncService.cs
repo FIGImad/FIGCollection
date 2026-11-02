@@ -201,7 +201,7 @@ namespace FIGPriceSyncSvc.Services
         {
             if (dataset.Dataset.Ticker.SecurityType == "FUT")
             {
-                _logger?.LogDebug("SyncPrices{0}: Syncing prices for ticker ({1}), dataset ({2})", (updateOnly ? "(Update)" : ""),
+                _logger.LogDebug("SyncPrices{0}: Syncing prices for ticker ({1}), dataset ({2})", (updateOnly ? "(Update)" : ""),
                     dataset.Dataset.Ticker.Symbol, dataset.Dataset.Id);
 
                 var bars = HistoricalData(dataset.Dataset, dataset.IBKRInterval, lastPriceRawDate);
@@ -229,11 +229,17 @@ namespace FIGPriceSyncSvc.Services
                     {
                         if (updateBars.Count > 0)
                         {
-                            MainRepo.UpsertPriceData(updateBars);
+                            PriceSyncDeadlockRetry.Execute(
+                                () => MainRepo.UpsertPriceData(updateBars, logDeadlocks: false),
+                                _logger, dataset.Dataset.Id, dataset.Dataset.Ticker.Symbol,
+                                "UpsertPriceData", updateBars.Count);
                         }
                         if (newBars.Count > 0 && !updateOnly)
                         {
-                            MainRepo.BulkPriceAppendEx(newBars);
+                            PriceSyncDeadlockRetry.Execute(
+                                () => MainRepo.BulkPriceAppendEx(newBars, useTransaction: true),
+                                _logger, dataset.Dataset.Id, dataset.Dataset.Ticker.Symbol,
+                                "BulkPriceAppend", newBars.Count);
                             //dataset.lastSyncTime = newBars[newBars.Count - 1].RawTime;
                         }
                         try
@@ -242,13 +248,17 @@ namespace FIGPriceSyncSvc.Services
                         }
                         catch (Exception exLastSyncTime)
                         {
-                            _logger?.LogError("SyncPrices: Exception retrieving lastSyncTime - {0}", exLastSyncTime.Message);
+                            _logger.LogError(exLastSyncTime,
+                                "Price sync watermark read failed. DatasetId={DatasetId}, Ticker={Ticker}, Operation=GetLastPriceData, SqlError={SqlError}",
+                                dataset.Dataset.Id, dataset.Dataset.Ticker.Symbol,
+                                (exLastSyncTime as Microsoft.Data.SqlClient.SqlException)?.Number);
+                            return false;
                         }
                         return true;
                     }
-                    catch (Exception ex)
+                    catch (Exception)
                     {
-                        _logger?.LogError("SyncPrices: Exception occured - {0}", ex.Message);
+                        // The persistence boundary logs the operation, dataset and final error.
                         return false;
                     }
                 }

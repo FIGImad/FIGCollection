@@ -11,14 +11,15 @@ internal sealed class ImportPricesPanel : UserControl
     private readonly Func<string> connection;
     private readonly Func<Func<CancellationToken,Task>,Task> run;
     private readonly Func<CancellationToken,Task<List<StudyTicker>>> loadTickers;
+    private readonly ConfiguredDataSet? selectedDataSet;
     private PriceImportPlan? plan;
     private string? plannedConnection;
     internal Func<string,Task>? BeforeImportAsync;
 
     public ImportPricesPanel(Func<string> connection,Func<Func<CancellationToken,Task>,Task> run,
-        Func<CancellationToken,Task<List<StudyTicker>>>? loadTickers=null)
+        Func<CancellationToken,Task<List<StudyTicker>>>? loadTickers=null,ConfiguredDataSet? selectedDataSet=null)
     {
-        this.connection=connection;this.run=run;Dock=DockStyle.Fill;
+        this.selectedDataSet=selectedDataSet;this.connection=connection;this.run=run;Dock=DockStyle.Fill;
         this.loadTickers=loadTickers??(ct=>new ESignalImportService(connection()).TickersAsync(ct));
         var layout=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=7};
         layout.RowStyles.Add(new(SizeType.AutoSize));layout.RowStyles.Add(new(SizeType.AutoSize));layout.RowStyles.Add(new(SizeType.AutoSize));
@@ -29,12 +30,13 @@ internal sealed class ImportPricesPanel : UserControl
         layout.Controls.Add(Row(browse,file));
         var load=new Button{Text="Refresh Tickers",AutoSize=true};
         load.Click+=async(_,_)=>await run(RefreshTickersAsync);
-        layout.Controls.Add(Row(new Label{Text="Ticker",AutoSize=true},ticker,load));
+        if(selectedDataSet is null)layout.Controls.Add(Row(new Label{Text="Ticker",AutoSize=true},ticker,load));
+        else layout.Controls.Add(new Label{AutoSize=true,Text=$"Ticker: {selectedDataSet.Symbol} — DataSet {selectedDataSet.DataSetId} — {selectedDataSet.IntervalName}"});
         zone.BindingContext=new BindingContext();zone.DisplayMember=nameof(TimeZoneInfo.DisplayName);
         var zones=TimeZoneInfo.GetSystemTimeZones().ToList();
         if(!zones.Any(z=>z.Id==TimeZoneInfo.Local.Id))zones.Add(TimeZoneInfo.Local);
         zone.DataSource=zones;zone.SelectedItem=zones.Single(z=>z.Id==TimeZoneInfo.Local.Id);
-        layout.Controls.Add(Row(new Label{Text="Source timezone",AutoSize=true},zone));
+        layout.Controls.Add(Row(new Label{Text="Source timezone",AutoSize=true,Margin=new Padding(3,7,3,3)},zone));
         layout.Controls.Add(new Label{AutoSize=true,MaximumSize=new(820,0),Text="Times are converted to UTC. Local timezone is selected by default. Ambiguous/nonexistent daylight-saving times are rejected. Files are sorted oldest first; interval detection uses the smallest spacing, allowing multiples for gaps."});
         var inspect=new Button{Text="Read file / preview import",AutoSize=true};inspect.Click+=async(_,_)=>await run(PreviewAsync);
         import.Click+=async(_,_)=>await run(ImportAsync);
@@ -44,9 +46,10 @@ internal sealed class ImportPricesPanel : UserControl
 
     private static FlowLayoutPanel Row(params Control[] controls)
     {var row=new FlowLayoutPanel{AutoSize=true,Dock=DockStyle.Fill,WrapContents=true};row.Controls.AddRange(controls);return row;}
-    private void InvalidatePreview(){plan=null;import.Enabled=false;preview.Text="Select a file and ticker, then preview the import.";}
+    private void InvalidatePreview(){plan=null;import.Enabled=false;preview.Text=selectedDataSet is null?"Select a file and ticker, then preview the import.":"Select a file and source timezone, then preview the import.";}
     internal async Task RefreshTickersAsync(CancellationToken ct)
     {
+        if(selectedDataSet is not null){InvalidatePreview();return;}
         int? selected=(ticker.SelectedItem as StudyTicker)?.Id;
         InvalidatePreview();preview.Text="Loading tickers…";
         ticker.DataSource=null;
@@ -58,11 +61,14 @@ internal sealed class ImportPricesPanel : UserControl
     private async Task PreviewAsync(CancellationToken ct)
     {
         InvalidatePreview();
-        if(ticker.SelectedItem is not StudyTicker selected)throw new InvalidDataException("Refresh tickers and select the ticker for this file.");
+        var selected=selectedDataSet is {} dataset?new StudyTicker(dataset.TickerId,dataset.Symbol):ticker.SelectedItem as StudyTicker;
+        if(selected is null)throw new InvalidDataException("Refresh tickers and select the ticker for this file.");
         if(zone.SelectedItem is not TimeZoneInfo timezone)throw new InvalidDataException("Select the source timezone.");
         string source=file.Text;plannedConnection=connection();preview.Text="Reading and validating file…";
         var prices=await Task.Run(()=>ESignalImportService.ReadFile(source,timezone,ct),ct);
-        plan=await Task.Run(()=>new ESignalImportService(plannedConnection).PreviewAsync(selected.Id,prices,ct),ct);
+        var candidate=await Task.Run(()=>new ESignalImportService(plannedConnection).PreviewAsync(selected.Id,prices,ct,selectedDataSet?.IntervalId),ct);
+        if(selectedDataSet is {} target&&candidate.DataSetId!=target.DataSetId)throw new InvalidDataException("Selected dataset changed. Close and reopen the import dialog.");
+        plan=candidate;
         preview.Text=Describe(plan);import.Enabled=plan.Action!=PriceImportAction.NoChange;
     }
 

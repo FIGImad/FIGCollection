@@ -15,7 +15,7 @@ using System.Diagnostics;
 
 namespace IBKRProvider.Service
 {
-    public class Provider : IProviderService, IContractChainProvider
+    public class Provider : IProviderService, IContractChainProvider, IStreamingBarProvider
     {
         private readonly IServiceProvider _serviceProvider;
         private readonly ProviderOptions _options;
@@ -360,6 +360,29 @@ namespace IBKRProvider.Service
             return -1;
         }
 
+        public IProviderBarSubscription SubscribeBars(InstrumentLookupRequest instrument,string barSize,string duration,bool includeExtendedHours)
+        {
+            lock(_connectionLock)
+            {
+                if(!IsConnected||_wrapper is null||_clientSocket is null)throw new IOException("IBKR is not connected.");
+                var wrapper=_wrapper;var socket=_clientSocket;int id=wrapper.NextReqId;
+                var stream=new ProviderBarSubscription(()=>
+                {
+                    wrapper.RemoveBarStream(id);
+                    lock(_connectionLock){if(ReferenceEquals(socket,_clientSocket)&&socket.IsConnected())socket.cancelHistoricalData(id);}
+                });
+                wrapper.RegisterBarStream(id,stream);
+                try
+                {
+                    socket.reqHistoricalData(id,new Contract{ConId=instrument.ConId,Symbol=instrument.Symbol,SecType=instrument.SecType,
+                        Currency=instrument.Currency,Exchange=instrument.Exchange,PrimaryExch=instrument.PrimaryExchange,
+                        LastTradeDateOrContractMonth=instrument.LastTradeDateOrContractMonth},"",duration,barSize,"TRADES",includeExtendedHours?0:1,2,true,[]);
+                    return stream;
+                }
+                catch{stream.Dispose();throw;}
+            }
+        }
+
         public List<BarData>? HistoricalDataRequest(HistoricalDataRequest request, int timeoutInMsec = 60000)
         {
             // Check connection - will throw ProviderException(-1, ProviderErrorCodes.COMM_ERR, "Provider Connection Error"); if not connected
@@ -372,12 +395,16 @@ namespace IBKRProvider.Service
             String queryTime = FIGCommon.Utilities.DateTimeUtil.ConvertUnixTimeToDateTime(request.StartRawTime).ToString("yyyyMMdd-HH:mm:ss");
             Contract contract = new Contract()
             {
+                ConId=request.Instrument?.ConId??0,
+                PrimaryExch=request.Instrument?.PrimaryExchange??"",
                 Symbol = request.Ticker.Symbol,
                 SecType = request.Ticker.SecType,
                 Currency = request.Ticker.Currency,
                 Exchange = request.Ticker.Exchange,
                 LastTradeDateOrContractMonth = request.Ticker.SecType is "FUT" or "FOP" ? TypeConvertUtil.GetStringValue(request.Ticker.ContractMonth) : null
             };
+            if(request.Instrument is {} exact)
+            {contract.Symbol=exact.Symbol;contract.SecType=exact.SecType;contract.Currency=exact.Currency;contract.Exchange=exact.Exchange;contract.LastTradeDateOrContractMonth=exact.LastTradeDateOrContractMonth;}
             int reqId = _wrapper?.NextReqId??-1;
             string eventId = $"REQ-{reqId}";
 

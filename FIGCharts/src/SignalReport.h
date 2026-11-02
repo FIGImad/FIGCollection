@@ -59,16 +59,20 @@ void refreshSignalReport() {
     }
     auto value=[](const SignalReportRow& r,int col)->double {switch(col){case 0:return static_cast<double>(r.entry);case 1:return r.side;case 2:return static_cast<double>(r.entry);case 3:return static_cast<double>(r.exit);case 4:return data.close[r.entry];case 5:return data.close[r.exit];case 6:return r.quantity;case 7:return r.gross;case 8:return r.net;case 9:return r.fees;case 10:return r.percent;default:return static_cast<double>(r.exit-r.entry);}};
     std::stable_sort(signalReportRows.begin(),signalReportRows.end(),[&](const auto& a,const auto& b){for(auto [column,descending]:signalReportSorts){double av=value(a,column),bv=value(b,column);if(av!=bv)return descending?av>bv:av<bv;}return a.entry<b.entry;});
-    SendMessage(signalReportList,WM_SETREDRAW,FALSE,0);ListView_DeleteAllItems(signalReportList);
+    // Keep the list, scroll position and window activation intact during live updates.
+    // The double-buffered list repaints only cells whose displayed text changed.
+    int existing=ListView_GetItemCount(signalReportList);
+    while(existing>static_cast<int>(signalReportRows.size()))ListView_DeleteItem(signalReportList,--existing);
     for(size_t i=0;i<signalReportRows.size();++i){const auto& r=signalReportRows[i];
         std::wstring cells[]{financialNumber(static_cast<double>(r.entry+1),0),fromUtf8(sideName(r.side)),reportTime(data.time[r.entry]),r.open?L"Open (marked)":reportTime(data.time[r.exit]),reportNumber(data.close[r.entry]),reportNumber(data.close[r.exit]),reportNumber(r.quantity),financialNumber(r.gross,2,true),financialNumber(r.net,2,true),reportNumber(r.fees),reportNumber(r.percent),financialNumber(static_cast<double>(r.exit-r.entry),0)};
-        LVITEMW item{};item.mask=LVIF_TEXT;item.iItem=static_cast<int>(i);item.pszText=cells[0].data();ListView_InsertItem(signalReportList,&item);
-        for(int c=1;c<12;++c)ListView_SetItemText(signalReportList,static_cast<int>(i),c,cells[c].data());
-        if(r.entry==selected)ListView_SetItemState(signalReportList,static_cast<int>(i),LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
+        if(static_cast<int>(i)>=existing){LVITEMW item{};item.mask=LVIF_TEXT;item.iItem=static_cast<int>(i);item.pszText=cells[0].data();ListView_InsertItem(signalReportList,&item);}
+        for(int c=0;c<12;++c){wchar_t previous[1024]{};ListView_GetItemText(signalReportList,static_cast<int>(i),c,previous,1024);if(cells[c]!=previous)ListView_SetItemText(signalReportList,static_cast<int>(i),c,cells[c].data());}
+        UINT state=r.entry==selected?LVIS_SELECTED|LVIS_FOCUSED:0;
+        if(ListView_GetItemState(signalReportList,static_cast<int>(i),LVIS_SELECTED|LVIS_FOCUSED)!=state)ListView_SetItemState(signalReportList,static_cast<int>(i),state,LVIS_SELECTED|LVIS_FOCUSED);
     }
-    SendMessage(signalReportList,WM_SETREDRAW,TRUE,0);InvalidateRect(signalReportList,nullptr,TRUE);
     std::wstring order;for(auto [column,descending]:signalReportSorts){if(!order.empty())order+=L", ";order+=signalReportColumnNames[column];order+=descending?L" descending":L" ascending";}
-    SetWindowTextW(signalReportWindow,(L"Signal report - "+std::to_wstring(signalReportRows.size())+L" signals | Sort: "+order+L" | Shift-click adds sort columns").c_str());
+    auto title=L"Signal report - "+std::to_wstring(signalReportRows.size())+L" signals | Sort: "+order+L" | Shift-click adds sort columns";
+    wchar_t previousTitle[2048]{};GetWindowTextW(signalReportWindow,previousTitle,2048);if(title!=previousTitle)SetWindowTextW(signalReportWindow,title.c_str());
 }
 void reportGoTo(){int i=ListView_GetNextItem(signalReportList,-1,LVNI_SELECTED);if(i>=0 && i<static_cast<int>(signalReportRows.size()))goToSignal(signalReportRows[i].entry);}
 std::wstring signalReportCsv() {
@@ -156,7 +160,7 @@ void showSignalReport(){
         auto sortHint=CreateWindowW(L"STATIC",L"Sort: click a column; Shift-click to add another",WS_CHILD|WS_VISIBLE,540,13,420,22,signalReportWindow,nullptr,wc.hInstance,nullptr);SendMessage(sortHint,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);
         SetTimer(signalReportWindow,1,500,nullptr);
     }
-    applyTheme();refreshSignalReport();ShowWindow(signalReportWindow,SW_SHOW);RECT r{};GetClientRect(signalReportWindow,&r);SendMessage(signalReportWindow,WM_SIZE,0,MAKELPARAM(r.right,r.bottom));SetForegroundWindow(signalReportWindow);syncToolbar();
+    applyTheme();refreshSignalReport();if(!restoringWorkspace)ShowWindow(signalReportWindow,SW_SHOW);RECT r{};GetClientRect(signalReportWindow,&r);SendMessage(signalReportWindow,WM_SIZE,0,MAKELPARAM(r.right,r.bottom));if(!restoringWorkspace)SetForegroundWindow(signalReportWindow);syncToolbar();
 }
 
 

@@ -18,21 +18,23 @@
 #include <chrono>
 #include "DemoOverlay.h"
 #include "DatabaseData.h"
+#include "RecentWorkspaces.h"
 #include "StudyValueCodecTests.h"
 
 using namespace figcharts;
 namespace {
 HWND window, statusLabel, toolbar;
 HWND signalFilterEdit=nullptr,signalFilterClear=nullptr,signalFilterFrame=nullptr;
-constexpr int SignalFilterSlot=1800,SignalFilterClear=1801,SignalFilterEdit=1802;
+constexpr int SignalFilterSlot=1800,SignalFilterClear=1801,SignalFilterEdit=1802,LiveLabelSlot=1803;
 std::wstring signalFilterText(){wchar_t text[128]{};if(signalFilterEdit)GetWindowTextW(signalFilterEdit,text,128);return text;}
 HWND financialWindow = nullptr, backgroundWindow = nullptr;
 HWND signalReportWindow=nullptr, signalReportList=nullptr;
 void updateFinancial();
-void refreshFinancialData();
+void refreshFinancialData(bool live=false,size_t changedFrom=0);
 size_t signalNavigationBar = SIZE_MAX, signalNavigationFirst = 0, signalNavigationCount = 0;
 constexpr int chartLeft = 0, chartTop = 36;
 void syncToolbar();
+void stopLiveMode();
 CsvData data;
 ChartOptions options;
 std::filesystem::path currentFile;
@@ -40,6 +42,7 @@ std::unique_ptr<FinanceChart> chart;
 std::unique_ptr<Gdiplus::Bitmap> bitmap;
 IStream* imageStream = nullptr;
 HFONT font;
+HFONT liveLabelFont=nullptr;
 std::filesystem::path signalCsvPath;
 std::filesystem::path chooseSignalCsvPath();
 HBITMAP chartPixels = nullptr, framePixels = nullptr;
@@ -59,6 +62,7 @@ bool gotoSelectionSet=false, syncingGoto=false;
 std::vector<XYChart*> chartPanels;
 POINT crossPoint{};
 bool crossVisible = false;
+size_t pinnedCrossBar=SIZE_MAX;
 bool testing = false;
 bool restoringWorkspace=false;
 bool saveWorkspace(bool saveAs=false);
@@ -84,14 +88,16 @@ void releaseFrame() {
     frameWidth = frameHeight = 0;
 }
 void flushPan() {
-    if(verticalPending){verticalPending=false;redraw();}
-    if (!panPending) return;
-    panPending = false;
-    if (options.first != pendingFirst || options.count != pendingCount || options.panExtra!=pendingExtra) { options.first = pendingFirst; options.count = pendingCount;options.panExtra=pendingExtra; redraw(); }
+    bool changed=verticalPending;verticalPending=false;
+    if(panPending){panPending=false;
+        if(options.first!=pendingFirst||options.count!=pendingCount||options.panExtra!=pendingExtra){options.first=pendingFirst;options.count=pendingCount;options.panExtra=pendingExtra;changed=true;}}
+    if(changed)redraw();
 }
 bool dragging = false, zoomDragging = false;
 size_t zoomStartCount = 0, zoomEnd = 0, renderedStride = 1;
-int dragStartX = 0;
+int dragStartX = 0, plotDragStartY=0;
+bool plotVerticalPan=false,plotVerticalMoved=false;
+double plotDragMid=0,plotDragSpan=1,plotPricePerPixel=0;
 size_t dragFirst = 0;
 double dragBarsPerPixel = 0;
 bool overPlot(int x, int y) {
@@ -155,6 +161,7 @@ XYChart* hitPanel(POINT point) {
 size_t selectedBar() {
     auto end = std::min(data.time.size(), options.first + options.count);
     if (!crossVisible || chartPanels.empty()) return signalNavigationBar < data.time.size() && signalNavigationFirst == options.first && signalNavigationCount == options.count ? signalNavigationBar : end - 1;
+    if(pinnedCrossBar<data.time.size())return pinnedCrossBar;
     auto p = chartPanels.front();
     auto x = p->getNearestXValue(crossPoint.x - chartLeft - p->getAbsOffsetX());
     return static_cast<size_t>(std::clamp((std::llround(x) + 1) * static_cast<long long>(renderedStride) - 1 + static_cast<long long>(options.first), static_cast<long long>(options.first), static_cast<long long>(end - 1)));
@@ -315,6 +322,7 @@ void redraw() {
     if(testing)updateLegend();else requestLegendRefresh();
 }
 void load(const std::filesystem::path& path, bool readDisk=true) {
+    stopLiveMode();
     LoadingIndicator indicator(L"Reading data file...\n"+path.filename().wstring());
     auto loaded = loadingTask([path]{return CsvData::load(path);});
     indicator.status(L"Preparing chart and studies...");
@@ -353,12 +361,15 @@ const ToolbarAction toolbarActions[]{
     {LoadWorkspaceMenu,L"",L"Open workspace"},{SaveWorkspaceMenu,L"",L"Save workspace"},{0,L"",L""},
     {ZoomIn,L"+",L"Zoom in"},{ZoomOut,L"",L"Zoom out"},{0,L"",L""},
     {Latest,L"",L"Go to end"},{Goto,L"",L"Go to date/time"},{PreviousSignal,L"",L"Go to previous signal"},{NextSignal,L"",L"Go to next signal"},{SignalFilterSlot,L"",L"SIDE filter"},{0,L"",L""},
-    {Legend,L"",L"Legend"},{AddFinancial,L"",L"Financial legend"},{SignalReport,L"",L"Signal performance report"},{0,L"",L""},{BackgroundRulesMenu,L"",L"Open background color rules dialog"},{Settings,L"",L"Settings"}
+    {Legend,L"",L"Legend"},{AddFinancial,L"",L"Financial legend"},{SignalReport,L"",L"Signal performance report"},{0,L"",L""},{BackgroundRulesMenu,L"",L"Open background color rules dialog"},{Settings,L"",L"Settings"},{0,L"",L""},{LiveLabelSlot,L"",L"Live Mode"},{LiveMode,L"",L"Live Mode ON / OFF"}
 };
 void syncToolbar() {
+    syncLiveMode();
     if (!toolbar) return;
     // Chart frames change continuously during dragging; button states usually do not.
     auto update=[&](int id,UINT message,int flag,bool value){auto state=SendMessage(toolbar,TB_GETSTATE,id,0);if(state!=-1 && ((state&flag)!=0)!=value)SendMessage(toolbar,message,id,MAKELONG(value,0));};
+    update(LiveMode,TB_ENABLEBUTTON,TBSTATE_ENABLED,databaseSource());
+    update(LiveMode,TB_CHECKBUTTON,TBSTATE_CHECKED,liveMode);
     update(Legend,TB_CHECKBUTTON,TBSTATE_CHECKED,!data.time.empty() && preferences.legend);
     update(SignalReport,TB_CHECKBUTTON,TBSTATE_CHECKED,IsWindowVisible(signalReportWindow)!=FALSE);
     update(SignalReport,TB_ENABLEBUTTON,TBSTATE_ENABLED,!financialResult.signals.empty());
@@ -381,21 +392,24 @@ void layoutSignalFilter(){
     for(HWND control:{signalFilterFrame,signalFilterEdit,signalFilterClear})SetWindowPos(control,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
 }
 void createToolbar() {
+    LOGFONTW labelFont{};GetObjectW(font,sizeof(labelFont),&labelFont);labelFont.lfHeight=-16;wcscpy_s(labelFont.lfFaceName,L"Segoe UI");liveLabelFont=CreateFontIndirectW(&labelFont);
     toolbar = CreateWindowExW(0, TOOLBARCLASSNAMEW, L"Chart toolbar", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TBSTYLE_FLAT | TBSTYLE_TOOLTIPS | CCS_NORESIZE | CCS_NOPARENTALIGN | CCS_NODIVIDER,
         0,0,600,chartTop,window,nullptr,GetModuleHandle(nullptr),nullptr);
     SendMessage(toolbar, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
     SendMessage(toolbar, TB_SETUNICODEFORMAT, TRUE, 0);
     SendMessage(toolbar, TB_SETMAXTEXTROWS, 0, 0);
+    SendMessage(toolbar,TB_SETEXTENDEDSTYLE,0,TBSTYLE_EX_DRAWDDARROWS);
     SendMessage(toolbar, TB_SETBUTTONSIZE,0,MAKELONG(36,30));
     for (const auto& a : toolbarActions) {
         TBBUTTON b{}; b.idCommand = a.id; b.fsState = TBSTATE_ENABLED;
-        b.fsStyle = (!a.id || a.id==SignalFilterSlot) ? BTNS_SEP : (a.id==AddFinancial || a.id==SignalReport) ? BTNS_CHECK : BTNS_BUTTON; b.iBitmap = a.id==SignalFilterSlot?140:a.id ? I_IMAGENONE : 12;
+        b.fsStyle = (!a.id || a.id==SignalFilterSlot || a.id==LiveLabelSlot) ? BTNS_SEP : (a.id==AddFinancial || a.id==SignalReport || a.id==LiveMode) ? BTNS_CHECK : a.id==LoadWorkspaceMenu?BTNS_DROPDOWN:BTNS_BUTTON; b.iBitmap = a.id==SignalFilterSlot?140:a.id==LiveLabelSlot?100:a.id ? I_IMAGENONE : 12;
         b.iString = reinterpret_cast<INT_PTR>(a.tip); SendMessage(toolbar,TB_ADDBUTTONSW,1,reinterpret_cast<LPARAM>(&b));
     }
     SendMessage(toolbar, TB_SETBUTTONSIZE,0,MAKELONG(36,30));
     signalFilterFrame=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_VISIBLE|WS_CLIPSIBLINGS,0,0,0,0,window,nullptr,GetModuleHandle(nullptr),nullptr);
     SetWindowSubclass(signalFilterFrame,signalFilterFrameProc,11,0);
     signalFilterEdit=CreateWindowW(L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,0,0,0,0,window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(SignalFilterEdit)),GetModuleHandle(nullptr),nullptr);
+    SetPropW(signalFilterEdit,L"FIGCharts.BorderlessEdit",reinterpret_cast<HANDLE>(1));
     signalFilterClear=CreateWindowW(L"BUTTON",L"Clear SIDE filter",WS_CHILD|WS_VISIBLE|WS_TABSTOP,0,0,0,0,window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(SignalFilterClear)),GetModuleHandle(nullptr),nullptr);
     SetPropW(signalFilterClear,L"FIGCharts.ClearSearch",reinterpret_cast<HANDLE>(1));SetWindowSubclass(signalFilterClear,themedButtonProc,10,0);
     SendMessage(signalFilterEdit,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);SendMessage(signalFilterEdit,EM_SETLIMITTEXT,100,0);
@@ -421,12 +435,14 @@ LRESULT toolbarDraw(NMCUSTOMDRAW* d) {
     if (d->dwDrawStage == CDDS_PREPAINT) { FillRect(d->hdc,&d->rc,appBackground()); return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT; }
     if (d->dwDrawStage == CDDS_POSTPAINT) {
         RECT filterSlot{};SendMessage(toolbar,TB_GETRECT,SignalFilterSlot,reinterpret_cast<LPARAM>(&filterSlot));FillRect(d->hdc,&filterSlot,appBackground());
+        RECT liveLabel{};SendMessage(toolbar,TB_GETRECT,LiveLabelSlot,reinterpret_cast<LPARAM>(&liveLabel));FillRect(d->hdc,&liveLabel,appBackground());
+        {int saved=SaveDC(d->hdc);SelectObject(d->hdc,liveLabelFont?liveLabelFont:font);SetBkMode(d->hdc,TRANSPARENT);SetTextColor(d->hdc,databaseSource()?appTextColor():RGB(110,120,132));liveLabel.left+=20;liveLabel.right-=2;DrawTextW(d->hdc,L"Live Mode",-1,&liveLabel,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);RestoreDC(d->hdc,saved);}
         if(!preferences.dark)return CDRF_DODEFAULT;
         // Native toolbar separators use bright system edges; paint a muted single line.
         auto pen=CreatePen(PS_SOLID,1,RGB(43,53,66));auto old=SelectObject(d->hdc,pen);
         int count=static_cast<int>(SendMessage(toolbar,TB_BUTTONCOUNT,0,0));
         for(int i=0;i<count;++i) {TBBUTTON button{};SendMessage(toolbar,TB_GETBUTTON,i,reinterpret_cast<LPARAM>(&button));
-            if(!(button.fsStyle&BTNS_SEP) || button.idCommand==SignalFilterSlot)continue;
+            if(!(button.fsStyle&BTNS_SEP) || (button.idCommand==SignalFilterSlot||button.idCommand==LiveLabelSlot))continue;
             RECT r{};SendMessage(toolbar,TB_GETITEMRECT,i,reinterpret_cast<LPARAM>(&r));FillRect(d->hdc,&r,appBackground());
             int x=(r.left+r.right)/2;MoveToEx(d->hdc,x,r.top+7,nullptr);LineTo(d->hdc,x,r.bottom-7);
         }
@@ -438,7 +454,11 @@ LRESULT toolbarDraw(NMCUSTOMDRAW* d) {
     auto brush = CreateSolidBrush(active ? (preferences.dark ? RGB(55,69,87) : RGB(215,226,240)) : appBackgroundColor()); FillRect(d->hdc,&r,brush); DeleteObject(brush);
     auto dc = d->hdc; int id = static_cast<int>(d->dwItemSpec);
     COLORREF color = (d->uItemState & CDIS_DISABLED) ? RGB(110,120,132) : appTextColor();
-    if(auto icon=toolbarPng(id)) {
+    if(id==LiveMode){
+        bool enabled=(d->uItemState&CDIS_DISABLED)==0;auto track=CreateSolidBrush(enabled&&liveMode?RGB(25,148,90):RGB(90,100,112));auto oldBrush=SelectObject(dc,track);auto oldPen=SelectObject(dc,GetStockObject(NULL_PEN));
+        RoundRect(dc,r.left+3,r.top+2,r.right-3,r.top+15,12,12);auto knob=CreateSolidBrush(RGB(235,241,247));SelectObject(dc,knob);int knobX=liveMode?r.right-15:r.left+5;Ellipse(dc,knobX,r.top+4,knobX+9,r.top+13);SelectObject(dc,oldBrush);SelectObject(dc,oldPen);DeleteObject(knob);DeleteObject(track);
+        SetBkMode(dc,TRANSPARENT);SetTextColor(dc,color);SelectObject(dc,font);RECT text{r.left,r.top+15,r.right,r.bottom};DrawTextW(dc,liveMode?L"ON":L"OFF",-1,&text,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+    }else if(auto icon=toolbarPng(id)) {
         // Preserve the supplied silhouette/alpha; tint black artwork for both themes.
         Gdiplus::ColorMatrix tint{};tint.m[3][3]=1;tint.m[4][4]=1;
         tint.m[4][0]=GetRValue(color)/255.0f;tint.m[4][1]=GetGValue(color)/255.0f;tint.m[4][2]=GetBValue(color)/255.0f;
@@ -540,6 +560,7 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_NOTIFY: {
             auto nm = reinterpret_cast<NMHDR*>(lp);
+            if(nm->hwndFrom==toolbar && nm->code==TBN_DROPDOWN){auto drop=reinterpret_cast<NMTOOLBARW*>(lp);if(drop->iItem==LoadWorkspaceMenu){RECT r{};SendMessage(toolbar,TB_GETRECT,LoadWorkspaceMenu,reinterpret_cast<LPARAM>(&r));POINT point{r.left,r.bottom};ClientToScreen(toolbar,&point);int command=TrackPopupMenu(workspaceOpenMenu,TPM_RETURNCMD|TPM_LEFTALIGN|TPM_TOPALIGN,point.x,point.y,0,window,nullptr);if(command)SendMessage(window,WM_COMMAND,command,0);return TBDDRET_DEFAULT;}}
             if (nm->hwndFrom == toolbar && nm->code == NM_CUSTOMDRAW) return toolbarDraw(reinterpret_cast<NMCUSTOMDRAW*>(lp));
             if (nm->hwndFrom == toolbar && nm->code == TBN_GETINFOTIPA) {
                 auto tip=reinterpret_cast<NMTBGETINFOTIPA*>(lp);
@@ -575,7 +596,6 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 syncToolbar();return 0;
             }
             if(id==SignalReport && reinterpret_cast<HWND>(lp)==toolbar && IsWindowVisible(signalReportWindow)){ShowWindow(signalReportWindow,SW_HIDE);syncToolbar();return 0;}
-            options.panExtra=0;pendingExtra=0;
             if (menuCommand(id)) return 0;
             if (id == Open) { auto p = choose(false); if (!p.empty()) load(p); }
             else if (id == Export && chart) { auto p = choose(true); if (!p.empty()) savePng(p, *chart); }
@@ -598,9 +618,12 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             flushPan();endDrag();auto menu=CreatePopupMenu();
             AppendMenuW(menu,MF_STRING|(options.autoScale?MF_CHECKED:0),1700,L"Auto Scale");
             AppendMenuW(menu,MF_STRING|(options.priceOnly?MF_CHECKED:0)|(options.autoScale?0:MF_GRAYED),1701,L"Scale Price Data Only");
+            AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+            AppendMenuW(menu,MF_STRING|(options.allowDragVertically?MF_CHECKED:0),1702,L"Allow Drag Vertically");
             size_t labels=menuLabels.size();themeMenu(menu,false);int command=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);DestroyMenu(menu);menuLabels.resize(labels);
             if(command==1700){if(options.autoScale){auto axis=chartPanels.front()->yAxis();setManualScale((axis->getMinValue()+axis->getMaxValue())/2,axis->getMaxValue()-axis->getMinValue());verticalPending=false;}else options.autoScale=true;redraw();}
-            else if(command==1701 && options.autoScale){options.priceOnly=!options.priceOnly;redraw();}return 0;
+            else if(command==1701 && options.autoScale){options.priceOnly=!options.priceOnly;redraw();}
+            else if(command==1702)options.allowDragVertically=!options.allowDragVertically;return 0;
         }
         case WM_MOUSEWHEEL: {
             POINT pt{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};ScreenToClient(hwnd,&pt);if(!overPriceAxis(pt.x,pt.y))break;
@@ -612,7 +635,7 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if(LOWORD(lp)==HTCLIENT && !dragging && !zoomDragging && !verticalDragging && overChartEndButton(pt)){SetCursor(LoadCursor(nullptr,IDC_HAND));return TRUE;}
             if(LOWORD(lp)==HTCLIENT && (verticalDragging||overPriceAxis(pt.x,pt.y))){SetCursor(LoadCursor(nullptr,IDC_SIZENS));return TRUE;}
             if (LOWORD(lp) == HTCLIENT && (dragging || zoomDragging || overTimeAxis(pt.x, pt.y) || overPlot(pt.x, pt.y))) {
-                SetCursor(LoadCursor(nullptr, dragging || zoomDragging || overTimeAxis(pt.x, pt.y) ? IDC_SIZEWE : IDC_CROSS)); return TRUE;
+                SetCursor(LoadCursor(nullptr, dragging ? (options.allowDragVertically?IDC_SIZEALL:IDC_SIZEWE) : zoomDragging || overTimeAxis(pt.x, pt.y) ? IDC_SIZEWE : IDC_CROSS)); return TRUE;
             }
             break;
         }
@@ -632,6 +655,10 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             {int study=chartStudyAt({GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});if(study>=0){highlightChartStudy(options.activeStudy==study?-1:study);redraw();}}
             if (!data.time.empty() && overPlot(GET_X_LPARAM(lp), GET_Y_LPARAM(lp))) {
                 dragging = true;
+                auto priceRect=panelRect(chartPanels.front());POINT start{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+                plotVerticalPan=options.allowDragVertically&&PtInRect(&priceRect,start)!=FALSE;plotVerticalMoved=false;plotDragStartY=start.y;
+                auto axis=chartPanels.front()->yAxis();plotDragSpan=axis->getMaxValue()-axis->getMinValue();plotDragMid=(axis->getMinValue()+axis->getMaxValue())/2;
+                plotPricePerPixel=plotDragSpan/std::max(1L,priceRect.bottom-priceRect.top);
                 dragStartX = GET_X_LPARAM(lp); dragFirst = options.first;dragExtra=options.panExtra;
                 dragBarsPerPixel = static_cast<double>(std::min(options.count, data.time.size())) /
                     std::max(1, static_cast<int>(bitmap->GetWidth()) - 65 - 70);
@@ -640,6 +667,7 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_MOUSEMOVE:
+            pinnedCrossBar=SIZE_MAX;
             crossPoint = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             crossVisible = hitPanel(crossPoint) != nullptr && !overChartEndButton(crossPoint);
             { TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, hwnd, 0}; TrackMouseEvent(&tracking); }
@@ -660,6 +688,9 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             } else if (dragging) {
                 if (!(wp & MK_LBUTTON)) { endDrag(); return 0; }
+                crossVisible=false;
+                int dy=GET_Y_LPARAM(lp)-plotDragStartY;
+                if(plotVerticalPan&&(plotVerticalMoved||std::abs(dy)>=3)){plotVerticalMoved=true;setManualScale(plotDragMid+dy*plotPricePerPixel,plotDragSpan);}
                 // Anchor to the initial viewport so rounding cannot accumulate while dragging.
                 auto shift = std::llround((GET_X_LPARAM(lp) - dragStartX) * dragBarsPerPixel);
                 double maxFirst=static_cast<double>(data.time.size()-std::min(options.count,data.time.size()));
@@ -672,6 +703,8 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             invalidateChart(); requestLegendRefresh();
             return 0;
         case WM_TIMER:
+            if(wp==LiveTimer){liveTick();return 0;}
+            if(wp==LiveResultTimer){liveTick(false);return 0;}
             if(wp==LegendTimer){flushLegendRefresh();return 0;}
             if (wp == PanTimer) { flushPan(); return 0; }
             break;
@@ -750,7 +783,7 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             EndPaint(hwnd, &ps); return 0;
         }
         case WM_CLOSE: if(loadingFile)return 0;if(!confirmWorkspaceSave())return 0;DestroyWindow(hwnd);return 0;
-        case WM_DESTROY: KillTimer(hwnd,LegendTimer);endDrag(); releaseFrame(); clearImage(); chart.reset(); PostQuitMessage(0); return 0;
+        case WM_DESTROY: if(liveLabelFont){DeleteObject(liveLabelFont);liveLabelFont=nullptr;}stopLiveMode();KillTimer(hwnd,LiveTimer);KillTimer(hwnd,LiveResultTimer);KillTimer(hwnd,LegendTimer);endDrag(); releaseFrame(); clearImage(); chart.reset(); PostQuitMessage(0); return 0;
         }
     } catch (const std::exception& e) { endDrag(); error(e); }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -777,7 +810,7 @@ void testInterface(const std::filesystem::path& output) {
     SendMessage(signalFilterEdit,WM_CHAR,L'-',0);SendMessage(signalFilterEdit,WM_CHAR,L'7',0);
     require(signalFilterText()==L"-7","SIDE filter must accept keyboard input");
     SendMessage(signalFilterClear,BM_CLICK,0,0);require(signalFilterText().empty(),"SIDE filter clear button must receive clicks");
-    require(SendMessage(toolbar, TB_BUTTONCOUNT, 0, 0) == 23, "Toolbar actions and separators missing");
+    require(SendMessage(toolbar, TB_BUTTONCOUNT, 0, 0) == 26, "Toolbar actions and separators missing");
     require(!GetDlgItem(window, Studies) && !GetDlgItem(window, AddOverlay), "Old sidebar controls must be removed");
     RECT original{}, resized{}; GetWindowRect(window, &original);
     SetCapture(window); dragging = false;
@@ -788,6 +821,21 @@ void testInterface(const std::filesystem::path& output) {
     GetClientRect(window, &resized);
     require(bitmap && bitmap->GetWidth() == static_cast<UINT>(resized.right) && bitmap->GetHeight() <= static_cast<UINT>(resized.bottom - chartTop - 22), "Chart must fit resized window");
     SetWindowPos(window, nullptr, 0, 0, original.right-original.left, original.bottom-original.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    {require(!SendMessage(toolbar,TB_ISBUTTONENABLED,LiveMode,0),"Live Mode must be disabled for file inputs");auto file=currentFile;
+     currentFile=L"database:7:0";syncToolbar();require(SendMessage(toolbar,TB_ISBUTTONENABLED,LiveMode,0),"Live Mode must enable for database inputs");menuCommand(LiveMode);require(liveMode&&SendMessage(toolbar,TB_ISBUTTONCHECKED,LiveMode,0),"Live Mode must visibly toggle ON");
+     std::promise<CsvData> pending;liveRequest=pending.get_future();pollSource=currentFile;pollConnection=preferences.databaseConnection;pollGeneration=liveGeneration;
+     liveTick();require(liveRequest.valid(),"A pending poll must not launch overlapping work");menuCommand(LiveMode);pending.set_value(CsvData{});liveTick();require(!liveMode&&!liveRequest.valid(),"Turning Live Mode off must discard queued results");menuCommand(LiveMode);std::promise<CsvData> failedPoll;liveRequest=failedPoll.get_future();pollGeneration=liveGeneration;pollSource=currentFile;pollConnection=preferences.databaseConnection;auto watermark=data.time.back();failedPoll.set_exception(std::make_exception_ptr(std::runtime_error("Disconnected test")));liveTick();require(liveMode&&!liveRequest.valid()&&data.time.back()==watermark,"Disconnection must leave Live Mode on and retain its catch-up watermark");menuCommand(LiveMode);currentFile=file;syncToolbar();
+     auto originalData=data;auto originalOptions=options;
+     CsvData delta;size_t last=data.time.size()-1;delta.time={data.time[last],data.time[last]+60};delta.open={data.open[last],data.open[last]};delta.high={data.high[last],data.high[last]};delta.low={data.low[last],data.low[last]};delta.close={data.close[last],data.close[last]};delta.volume={data.volume[last]+1,data.volume[last]};for(auto& series:data.studies)delta.studies.push_back({series.name,{series.values[last],series.values[last]}});
+     options.count=100;options.first=data.time.size()-100;options.panExtra=0;applyLiveBars(delta);require(data.time.size()==originalData.time.size()+1&&options.first==data.time.size()-100,"Live chart at the end must follow appended bars");
+     options.first=20;delta.time={delta.time.back()+60};for(auto values:{&delta.open,&delta.high,&delta.low,&delta.close,&delta.volume})values->resize(1);for(auto& series:delta.studies)series.values.resize(1);applyLiveBars(delta);require(options.first==20,"Live updates must preserve a historical viewport");
+     options.first=data.time.size()-options.count;options.panExtra=2.5;double bufferedLeft=options.first+options.panExtra;SendMessage(window,WM_COMMAND,Settings,0);require(options.panExtra==2.5&&options.first+options.panExtra==bufferedLeft,"Opening Settings must preserve the live viewport buffer");
+     delta.time={data.time.back()};delta.volume[0]+=10;applyLiveBars(delta);require(options.panExtra==2.5&&options.first+options.panExtra==bufferedLeft,"Current-bar revisions must preserve the blank-space buffer");
+     for(int added=1;added<=4;++added){delta.time[0]=data.time.back()+60;applyLiveBars(delta);require(std::abs(options.panExtra-std::max(0.0,2.5-added))<0.001,"New bars must consume blank space before scrolling");if(added<=2)require(std::abs(options.first+options.panExtra-bufferedLeft)<0.001,"The chart must stay anchored while new bars fill its buffer");else require(options.first==data.time.size()-options.count,"The chart must follow after the buffer is exhausted");}
+     data=std::move(originalData);options=originalOptions;refreshFinancialData();backgroundCache=calculateBackground(data,backgroundRules);redraw();
+     auto history=recentWorkspaces;recentWorkspaces={std::filesystem::absolute(L"recent-one.figworkspace"),std::filesystem::absolute(L"recent-two.figworkspace")};rebuildRecentWorkspaceMenu();require(GetMenuItemCount(workspaceOpenMenu)==4&&GetMenuItemID(workspaceOpenMenu,2)==RecentWorkspaceFirst,"Open Workspace must list recent workspace commands");recentWorkspaces=history;rebuildRecentWorkspaceMenu();
+    }
+    {RECT label{},toggle{};SendMessage(toolbar,TB_GETRECT,LiveLabelSlot,reinterpret_cast<LPARAM>(&label));SendMessage(toolbar,TB_GETRECT,LiveMode,reinterpret_cast<LPARAM>(&toggle));require(label.right-label.left==100&&toggle.left>=label.right,"Live Mode label must reserve spacing before the switch");}
     require(data.time.size() >= 600, "UI test fixture requires at least 600 bars");
     require(options.type == ChartType::OHLC && !options.volume, "Default OHLC/volume settings failed");
     for (int type = 0; type < 3; ++type) {
@@ -995,10 +1043,26 @@ void testInterface(const std::filesystem::path& output) {
     bool rejectedGap = false; try { displayToUtc(missing); } catch (...) { rejectedGap = true; }
     require(rejectedGap, "Nonexistent DST time accepted");
     showSettings();
-    require(TabCtrl_GetItemCount(GetDlgItem(settingsWindow,SettingsTabs))==2,"Settings need General and Database tabs");
+    require(TabCtrl_GetItemCount(GetDlgItem(settingsWindow,SettingsTabs))==3,"Settings need General, Database and Live Mode tabs");
     TabCtrl_SetCurSel(GetDlgItem(settingsWindow,SettingsTabs),1);settingsTab();require((GetWindowLongPtr(GetDlgItem(settingsWindow,DatabaseConnection),GWL_STYLE)&WS_VISIBLE)!=0 && (GetWindowLongPtr(GetDlgItem(settingsWindow,DefaultType),GWL_STYLE)&WS_VISIBLE)==0,"Database tab visibility failed");
+    TabCtrl_SetCurSel(GetDlgItem(settingsWindow,SettingsTabs),2);settingsTab();require((GetWindowLongPtr(GetDlgItem(settingsWindow,LivePollInterval),GWL_STYLE)&WS_VISIBLE)!=0 && (GetWindowLongPtr(GetDlgItem(settingsWindow,DatabaseConnection),GWL_STYLE)&WS_VISIBLE)==0,"Live Mode tab visibility failed");
+    {auto originalConnection=databaseDraftConnection;
+     SetDlgItemTextW(settingsWindow,DatabaseDsn,L"FIGAutoTrader");SetDlgItemTextW(settingsWindow,DatabaseName,L"FIGMarketLive");SetDlgItemTextW(settingsWindow,DatabaseUser,L"demo");SetDlgItemTextW(settingsWindow,DatabasePassword,L"test;pass}word");
+     auto fields=odbcFields(databaseDraftConnection);require(fields[L"DSN"]==L"FIGAutoTrader"&&fields[L"DATABASE"]==L"FIGMarketLive"&&fields[L"UID"]==L"demo"&&fields[L"PWD"]==L"test;pass}word","Database controls must construct the connection string");require(controlText(settingsWindow,DatabaseConnection).find(L"test;pass")==std::wstring::npos,"Connection preview must hide the password");databaseDraftConnection=originalConnection;SetDlgItemTextW(settingsWindow,DatabaseConnection,maskedDatabaseConnection(originalConnection).c_str());
+    }
+    {auto edit=GetDlgItem(settingsWindow,LivePollInterval);RECT outer{},client{};GetWindowRect(edit,&outer);GetClientRect(edit,&client);POINT origin{};ClientToScreen(edit,&origin);auto dc=GetDC(edit);auto oldFont=SelectObject(dc,reinterpret_cast<HFONT>(SendMessage(edit,WM_GETFONT,0,0)));TEXTMETRICW metric{};GetTextMetricsW(dc,&metric);SelectObject(dc,oldFont);ReleaseDC(edit,dc);
+     require(origin.y-outer.top>=3&&std::abs((origin.y+metric.tmHeight/2)-(outer.top+(outer.bottom-outer.top)/2))<=1,"Single-line edit text must be vertically centered with padding");require(LOWORD(SendMessage(edit,EM_GETMARGINS,0,0))>=6,"Text boxes must have horizontal padding");
+     {auto screen=GetDC(edit),memory=CreateCompatibleDC(screen);int width=outer.right-outer.left,height=outer.bottom-outer.top;auto pixels=CreateCompatibleBitmap(screen,width,height);auto previous=SelectObject(memory,pixels);RECT background{0,0,width,height};FillRect(memory,&background,appBackground());SendMessage(edit,WM_PRINT,reinterpret_cast<WPARAM>(memory),PRF_CLIENT|PRF_NONCLIENT|PRF_ERASEBKGND);auto border=preferences.dark?RGB(92,104,120):RGB(128,138,150);require(GetPixel(memory,width/2,0)==border&&GetPixel(memory,width/2,height-1)==border&&GetPixel(memory,0,height/2)==border&&GetPixel(memory,width-1,height/2)==border,"Padded text boxes must retain all four outer borders");Gdiplus::Bitmap capture(pixels,nullptr);auto path=output;path+=L".edit-border.png";capture.Save(path.c_str(),&png);SelectObject(memory,previous);DeleteObject(pixels);DeleteDC(memory);ReleaseDC(edit,screen);}
+     SendMessage(edit,EM_SETSEL,0,-1);SendMessageW(edit,EM_REPLACESEL,FALSE,reinterpret_cast<LPARAM>(L"2"));require(controlText(settingsWindow,LivePollInterval)==L"2","Padded numeric edit must retain native editing behavior");
+     RECT bounds{};GetClientRect(settingsWindow,&bounds);auto screen=GetDC(settingsWindow);auto memory=CreateCompatibleDC(screen);auto pixels=CreateCompatibleBitmap(screen,bounds.right,bounds.bottom);auto previous=SelectObject(memory,pixels);FillRect(memory,&bounds,appBackground());SendMessage(settingsWindow,WM_PRINT,reinterpret_cast<WPARAM>(memory),PRF_CLIENT|PRF_CHILDREN|PRF_NONCLIENT|PRF_ERASEBKGND);Gdiplus::Bitmap snapshot(pixels,nullptr);auto path=output;path+=L".settings-padding.png";snapshot.Save(path.c_str(),&png);SelectObject(memory,previous);DeleteObject(pixels);DeleteDC(memory);ReleaseDC(settingsWindow,screen);
+    }
+    SetDlgItemTextW(settingsWindow,LivePollInterval,L"3");SendDlgItemMessage(settingsWindow,ExtendPricesAndStudies,BM_SETCHECK,BST_CHECKED,0);
     TabCtrl_SetCurSel(GetDlgItem(settingsWindow,SettingsTabs),0);settingsTab();
     SendMessage(settingsWindow, WM_COMMAND, ApplyPreferences, 0);
+    require(preferences.livePollSeconds==3&&preferences.extendPricesAndStudies&&livePollingMilliseconds()==3000,"Live Mode settings must apply");
+    {auto prefPath=output;prefPath+=L".live-preferences";auto livePreferences=preferences;writePreferences(prefPath);preferences.livePollSeconds=1;preferences.extendPricesAndStudies=false;readPreferences(prefPath);require(preferences.livePollSeconds==3&&preferences.extendPricesAndStudies,"Live Mode settings must persist");
+     {std::ofstream older(prefPath);older<<"FIGChartsPreferences 1\n0 0 1 0\n\"\"\n\"\"\n0\n\"\"\n0\n";}readPreferences(prefPath);require(preferences.livePollSeconds==1&&!preferences.extendPricesAndStudies,"Older settings must retain Live Mode defaults");preferences=livePreferences;std::filesystem::remove(prefPath);}
+
     require(options.type == ChartType::Line && preferences.dark && !IsWindowVisible(legendWindow), "Apply settings failed");
     {auto tabs=GetDlgItem(settingsWindow,SettingsTabs);RECT bounds{};GetClientRect(tabs,&bounds);
      auto screen=GetDC(tabs),dc=CreateCompatibleDC(screen);auto pixels=CreateCompatibleBitmap(screen,bounds.right,bounds.bottom);auto old=SelectObject(dc,pixels);
@@ -1008,6 +1072,10 @@ void testInterface(const std::filesystem::path& output) {
       Gdiplus::Bitmap capture(pixels,nullptr);auto path=output;path+=selected?L".database-tab.png":L".general-tab.png";capture.Save(path.c_str(),&png);
      }
      TabCtrl_SetCurSel(tabs,0);settingsTab();SelectObject(dc,old);DeleteObject(pixels);DeleteDC(dc);ReleaseDC(tabs,screen);
+    }
+    {auto screen=GetDC(window),dc=CreateCompatibleDC(screen);auto pixels=CreateCompatibleBitmap(screen,72,64);auto old=SelectObject(dc,pixels);bool dark=preferences.dark;
+     for(int row=0;row<2;++row)for(int col=0;col<2;++col){preferences.dark=row==0;liveMode=col==1;NMCUSTOMDRAW draw{};draw.hdc=dc;draw.dwDrawStage=CDDS_ITEMPREPAINT;draw.dwItemSpec=LiveMode;draw.rc={col*36,row*32,col*36+36,row*32+32};toolbarDraw(&draw);}
+     liveMode=false;preferences.dark=dark;Gdiplus::Bitmap snap(pixels,nullptr);auto path=output;path+=L".live-switch.png";snap.Save(path.c_str(),&png);SelectObject(dc,old);DeleteObject(pixels);DeleteDC(dc);ReleaseDC(window,screen);
     }
     auto darkPreview = output; darkPreview += L".dark.png"; savePng(darkPreview, *chart);
     NMLVCUSTOMDRAW custom{}; custom.nmcd.dwDrawStage = CDDS_ITEMPREPAINT | CDDS_SUBITEM; custom.nmcd.dwItemSpec = 0;
@@ -1117,12 +1185,36 @@ void testInterface(const std::filesystem::path& output) {
         SetDlgItemTextW(financialWindow,FinQuantity,L"1");SendMessage(financialWindow,WM_COMMAND,FinApply,0);
         require(financialResult.bars.size()==data.time.size() && options.signalStudy>=0,"Financial UI must calculate all source bars");
         require(!financialResult.sides.empty() && ListView_GetItemCount(financialSides)>0,"Financial side controls missing");
+        {auto beforeData=data;auto beforeOptions=options;auto beforeStudies=savedStudies;
+         addStudy(0,true);options.count=100;options.first=data.time.size()-100;redraw();
+         pinnedCrossBar=options.first+10;crossVisible=true;updateLegend();auto inspected=selectedBar();
+         auto financialText=financialValue(0),studyText=legendValue(0);auto financialFormats=financialFormattedCells,studyFormats=legendFormattedCells;
+         for(auto list:{financialSummary,financialValues,legendStudies})ValidateRect(list,nullptr);
+         CsvData change;size_t last=data.time.size()-1;change.time={data.time[last]};change.open={data.open[last]};change.high={data.high[last]};change.low={data.low[last]};change.close={data.close[last]+0.01};change.volume={data.volume[last]};for(auto& series:data.studies)change.studies.push_back({series.name,{series.values[last]}});
+         applyLiveBars(change);
+         require(crossVisible&&selectedBar()==inspected,"Live updates must retain the crosshair's source bar");
+         require(financialValue(0)==financialText&&legendValue(0)==studyText&&financialFormattedCells==financialFormats&&legendFormattedCells==studyFormats,"Historical legend caches must survive updates to a different bar");
+         for(auto list:{financialSummary,financialValues,legendStudies})require(!GetUpdateRect(list,nullptr,FALSE),"Live updates to a different bar must not repaint legend tables");
+         auto bounds=panelRect(chartPanels.front());int priceY=chartPanels.front()->getAbsOffsetY()+chartPanels.front()->getYCoor(data.close.back());Gdiplus::Color marker;
+         bitmap->GetPixel(bounds.right+3,priceY-2,&marker);require(marker.GetR()==0x19&&marker.GetG()==0x7c&&marker.GetB()==0x68,"Last-close box must track the latest close on the price scale");
+         pinnedCrossBar=last;crossVisible=true;updateLegend();auto currentFormats=financialFormattedCells;change.close[0]+=0.01;applyLiveBars(change);financialValue(0);require(financialFormattedCells>currentFormats,"Legend on the updated bar must refresh its values");
+         data=std::move(beforeData);options=beforeOptions;savedStudies=beforeStudies;crossVisible=false;pinnedCrossBar=SIZE_MAX;rebuildStudyRows();refreshFinancialData();backgroundCache=calculateBackground(data,backgroundRules);redraw();
+        }
         SendMessage(financialWindow,WM_COMMAND,FinDeselectAll,0);for(double side:financialSideRows)require(!financialConfig.sides.at(side).show,"Deselect all failed");
         SendMessage(financialWindow,WM_COMMAND,FinSelectAll,0);for(double side:financialSideRows)require(financialConfig.sides.at(side).show,"Select all failed");
         if(financialResult.signals.size()>1) {
             showSignalReport();
             require(reportSideMatches(4.9988,L"4.9") && reportSideMatches(-4.9988,L"4.9") && !reportSideMatches(-4.88,L"4.9"),"SIDE filter must match magnitude prefixes of either sign");
             auto reportTotal=signalReportRows.size();
+            ValidateRect(signalReportList,nullptr);refreshSignalReport();
+            require(!GetUpdateRect(signalReportList,nullptr,FALSE),"Unchanged report must not repaint on refresh");
+            auto reportFocus=GetFocus();auto reportForeground=GetForegroundWindow();RECT reportRect{};GetWindowRect(signalReportWindow,&reportRect);
+            CsvData reportDelta;size_t tail=data.time.size()-1;reportDelta.time={data.time[tail]};reportDelta.open={data.open[tail]};reportDelta.high={data.high[tail]};reportDelta.low={data.low[tail]};reportDelta.close={data.close[tail]};reportDelta.volume={data.volume[tail]+1};
+            for(const auto& study:data.studies)reportDelta.studies.push_back({study.name,{study.values[tail]}});
+            applyLiveBars(reportDelta);RECT updatedReportRect{};GetWindowRect(signalReportWindow,&updatedReportRect);
+            require(IsWindowVisible(signalReportWindow)&&EqualRect(&reportRect,&updatedReportRect)&&GetFocus()==reportFocus&&GetForegroundWindow()==reportForeground,"Live report update must preserve visibility, geometry and focus");
+            data.volume[tail]-=1;
+
             require(financialNumber(1234567.89)==L"1,234,567.89" && financialNumber(-1234.5,2,true)==L"(1,234.50)","Financial formatting must group thousands and use accounting losses");
             require(reportTime(data.time.front()).size()==16 && reportTime(data.time.front())[10]==L' ',"Report timestamps must use local minute precision without zone suffix");
             sortReportColumn(1,false);sortReportColumn(2,true);refreshSignalReport();
@@ -1243,6 +1335,14 @@ void testInterface(const std::filesystem::path& output) {
     double oldSpan=chartPanels.front()->yAxis()->getMaxValue()-chartPanels.front()->yAxis()->getMinValue();
     SendMessage(window,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(px,py));SendMessage(window,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(px,py-60));SendMessage(window,WM_LBUTTONUP,0,MAKELPARAM(px,py-60));
     require(!options.autoScale && options.priceOnly && options.scaleMax-options.scaleMin<oldSpan && !verticalDragging,"Vertical axis drag must disable auto scale and zoom in");
+    auto beforePanLow=options.scaleMin;auto beforePanSpan=options.scaleMax-options.scaleMin;
+    int plotX=(priceArea.left+priceArea.right)/2,plotY=(priceArea.top+priceArea.bottom)/2;
+    options.allowDragVertically=false;
+    SendMessage(window,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(plotX,plotY));SendMessage(window,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(plotX,plotY+40));SendMessage(window,WM_LBUTTONUP,0,MAKELPARAM(plotX,plotY+40));
+    require(options.scaleMin==beforePanLow&&std::abs(options.scaleMax-options.scaleMin-beforePanSpan)<1e-8,"Disabled vertical dragging must preserve the price range");
+    options.allowDragVertically=true;
+    SendMessage(window,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(plotX,plotY));SendMessage(window,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(plotX,plotY+40));SendMessage(window,WM_LBUTTONUP,0,MAKELPARAM(plotX,plotY+40));
+    require(!options.autoScale&&options.scaleMin>beforePanLow&&std::abs(options.scaleMax-options.scaleMin-beforePanSpan)<1e-8,"Plot drag must translate the price range without zooming");
     double savedLow=options.scaleMin,savedHigh=options.scaleMax;
     require(StudyEntry{}.decimals==2,"Study precision must default to two decimals");
     for(int precision:{0,4,10,2,4}){
@@ -1320,6 +1420,15 @@ void testInterface(const std::filesystem::path& output) {
 
     setFinancialCompact(true);
     ListView_SetColumnWidth(signalReportList,0,321);ListView_SetColumnWidth(signalReportList,6,0);auto savedReportWidths=currentSignalReportWidths();
+    auto liveTestSource=currentFile;
+    currentFile=L"database:1";restoreLiveMode(true);
+    require(liveMode && workspaceSnapshot().find("LIVEMODE 1\n")!=std::string::npos,"Workspace must serialize Live Mode on");
+    restoreLiveMode(false);
+    require(!liveMode && workspaceSnapshot().find("LIVEMODE 0\n")!=std::string::npos,"Workspace must serialize Live Mode off");
+    currentFile=liveTestSource;restoreLiveMode(true);
+    require(!liveMode,"File sources must not restore database polling");
+    ShowWindow(signalReportWindow,SW_HIDE);SetWindowPos(signalReportWindow,nullptr,120,140,900,500,SWP_NOZORDER|SWP_NOACTIVATE);
+    RECT savedReportRect{};GetWindowRect(signalReportWindow,&savedReportRect);
     workspacePath=workspaceTest;saveWorkspace();auto savedTitle=preferences.title;auto savedStudyCount=options.studies.size();auto savedFinancial=financialConfig;RECT savedRect{};GetWindowRect(legendWindow,&savedRect);
     preferences.title="changed";options.volume=true;options.first=0;options.studies.clear();
     ListView_SetColumnWidth(signalReportList,0,55);ListView_SetColumnWidth(signalReportList,6,99);
@@ -1330,12 +1439,15 @@ void testInterface(const std::filesystem::path& output) {
     require(panelFontBold[0] && panelFontBold[1] && panelFontBold[2],"Workspace must preserve bold table fonts");
     require(!financialTopEnabled[2],"Workspace must preserve individual financial metric visibility");
     require(currentSignalReportWidths()==savedReportWidths,"Workspace must restore report widths including hidden columns");
-    DestroyWindow(signalReportWindow);signalReportWindow=signalReportList=nullptr;showSignalReport();ShowWindow(signalReportWindow,SW_HIDE);
+    require(!IsWindowVisible(signalReportWindow),"Workspace must restore a closed signal report");
+    RECT restoredReportRect{};GetWindowRect(signalReportWindow,&restoredReportRect);require(EqualRect(&savedReportRect,&restoredReportRect),"Workspace must restore report position and size");
+    DestroyWindow(signalReportWindow);signalReportWindow=signalReportList=nullptr;loadWorkspace(workspaceTest);
+    require(IsWindow(signalReportWindow)&&!IsWindowVisible(signalReportWindow),"Workspace must recreate a saved closed report");
     require(currentSignalReportWidths()==savedReportWidths,"Lazily created report must retain workspace column widths");
     require(signalCsvPath==std::filesystem::path(output.wstring()+L".csv") && panelFontSizes[0]==9.5 && panelFontSizes[1]==9.5 && panelFontSizes[2]==9.5,"Workspace must preserve CSV destination and panel fonts");
     require(financialConfig.sides.at(-4.9982).color==0x123456 && financialConfig.sides.at(7.1222).color==0xabcdef && !financialConfig.sides.at(7.1222).show,"Workspace must retain absent SIDE identities and colors");
     require(gotoSelectionSet && gotoSelection.wYear==savedGotoSelection.wYear && gotoSelection.wMonth==savedGotoSelection.wMonth && gotoSelection.wDay==savedGotoSelection.wDay && gotoSelection.wHour==savedGotoSelection.wHour && gotoSelection.wMinute==savedGotoSelection.wMinute && gotoSelection.wSecond==savedGotoSelection.wSecond,"Workspace Go To selection not restored");
-    require(!options.autoScale && options.priceOnly && options.scaleMin==savedLow && options.scaleMax==savedHigh,"Workspace must restore manual price scale");
+    require(options.allowDragVertically && !options.autoScale && options.priceOnly && options.scaleMin==savedLow && options.scaleMax==savedHigh,"Workspace must restore manual price scale");
     require(preferences.title==savedTitle && !options.volume && options.first==10 && options.count==120 && options.studies.size()==savedStudyCount && options.studies[0].type==2 && !options.studies[0].enabled && options.studies[0].decimals==4,"Workspace chart settings not restored");
     require(financialCompact && legendAdvanced && pickerExpanded && controlText(studyPicker,PickerSearch)==L"_MA" && financialConfig.study==savedFinancial.study,"Workspace legend settings not restored");
     RECT restoredRect{};GetWindowRect(legendWindow,&restoredRect);require(EqualRect(&savedRect,&restoredRect),"Workspace legend geometry not restored");
@@ -1388,7 +1500,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     enumerateZones(); if (!testing) readPreferences(preferenceFolder() / L"preferences.txt");
     int result = 0;
     try {
-        if (argc > 1 && std::wstring(argv[1]) == L"--self-test") { testCsv(); testFigData(); testStudyCodec(); testFinancial(); testBackground(); }
+        if (argc > 1 && std::wstring(argv[1]) == L"--self-test") { testCsv(); testFigData(); testStudyCodec(); testDatabaseTail(); testFinancial(); testBackground(); }
         else if(argc==3 && std::wstring(argv[1])==L"--benchmark-study-decode"){benchmarkStudyDecode(argv[2]);}
         else if (argc == 4 && std::wstring(argv[1]) == L"--render") {
             auto d = CsvData::load(argv[2]); ChartOptions opts;

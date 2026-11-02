@@ -96,9 +96,12 @@ internal sealed class TrayContext : ApplicationContext
     private bool resourcesDisposed;
     private readonly Form window = new() { Text="FIGMarketLive — Study monitor", Width=780, Height=440 };
     private readonly TextBox status = new() { Multiline=true, ReadOnly=true, Dock=DockStyle.Fill, ScrollBars=ScrollBars.Vertical };
-    private readonly Button start = new() { Text="Start studies", AutoSize=true };
+    private readonly StartStopSwitch start = new();
     private readonly Button pause = new() { Text="Pause", AutoSize=true, Enabled=false };
-    private readonly Button priceSync = new() { Text="Start Price Sync", AutoSize=true };
+    private readonly CheckBox compactLog = new() { Text="Compact log", AutoSize=true, Checked=true, Margin=new Padding(8,8,3,3) };
+    private bool togglingWorkers;
+    private bool studiesPaused;
+    private readonly ToolStripMenuItem pauseMenu=new("Pause");
     private readonly Label priceSyncState=new(){Text="Price Sync stopped.",Dock=DockStyle.Top,AutoSize=true,Padding=new Padding(8),MaximumSize=new Size(740,0)};
     private CancellationTokenSource? priceCancellation;
     private Task? priceWorker;
@@ -117,44 +120,37 @@ internal sealed class TrayContext : ApplicationContext
         logs=LoggerFactory.Create(builder=>builder.AddProvider(new FileLoggerProvider(Path.Combine(logRoot,"marketlive.log"))));
         var buttons=new FlowLayoutPanel { Dock=DockStyle.Top, AutoSize=true };
         var settings=new Button { Text="Configuration", AutoSize=true };
-        var tools=new Button { Text="Tools",AutoSize=true };
         window.Icon=branding.ApplicationIcon;
-        branding.Apply(settings,"settings.png");branding.Apply(start,"play.png");branding.Apply(pause,"pause.png");
-        branding.Apply(tools,"tools.png");tools.Click+=async(_,_)=>await OpenToolsAsync();
-        settings.Click+=async (_,_)=>await OpenSettingsAsync(); start.Click+=async (_,_)=>await StartAsync(); pause.Click+=async (_,_)=>await StopAsync();
-        branding.Apply(priceSync,"stock-sync.png");priceSync.Image=branding.PriceSyncImage(false);
-        priceSync.Click+=async (_,_)=>{if(priceCancellation is not null)await StopPriceSyncAsync();else await StartPriceSyncAsync();};
-        buttons.Controls.AddRange([priceSync,start,pause,settings,tools]);
+        branding.Apply(settings,"settings.png");branding.Apply(pause,"pause.png");
+        settings.Click+=async (_,_)=>await OpenSettingsAsync(); start.Click+=async (_,_)=>await ToggleWorkersAsync(); pause.Click+=async (_,_)=>await TogglePauseAsync();
+
+
+        buttons.Controls.AddRange([start,pause,settings]);
+        try{compactLog.Checked=SettingsFile.Load(settingsPath).CompactLog;}catch{ /* Startup/configuration reports invalid settings separately. */ }
+        compactLog.CheckedChanged+=(_,_)=>
+        {
+            try{var saved=SettingsFile.Load(settingsPath);saved.CompactLog=compactLog.Checked;SettingsFile.Save(settingsPath,saved);}
+            catch(Exception ex){MessageBox.Show(window,$"Could not save log preference: {ex.Message}","Log settings");}
+        };
+        buttons.Controls.Add(compactLog);
         window.Controls.Add(status);window.Controls.Add(priceSyncState); window.Controls.Add(buttons);
         window.FormClosing+=(_,e)=> { if (!exiting) { e.Cancel=true; window.Hide(); } };
         var menu=new ContextMenuStrip();
         menu.Items.Add("Open",null,(_,_)=>Show());
-        menu.Items.Add("Start studies",branding.Image("play.png",16),async (_,_)=>await StartAsync());
-        menu.Items.Add("Pause",branding.Image("pause.png",16),async (_,_)=>await StopAsync());
+        menu.Items.Add("Start / Stop",null,async (_,_)=>await ToggleWorkersAsync());
+        pauseMenu.Image=branding.Image("pause.png",16);pauseMenu.Enabled=false;pauseMenu.Click+=async(_,_)=>await TogglePauseAsync();menu.Items.Add(pauseMenu);
         menu.Items.Add("Configuration",branding.Image("settings.png",16),async (_,_)=>await OpenSettingsAsync());
-        menu.Items.Add("Tools",branding.Image("tools.png",16),async(_,_)=>await OpenToolsAsync());
         menu.Items.Add("Exit",null,async (_,_)=> { exiting=true; await StopPriceSyncAsync();await StopAsync(); ExitThread(); });
         tray=new NotifyIcon { Text="FIGMarketLive — idle", Icon=branding.TrayIcon(MonitorIconState.Off), Visible=true, ContextMenuStrip=menu };
         healthTimer.Tick+=(_,_)=>UpdateTray();healthTimer.Start();
         tray.DoubleClick+=(_,_)=>Show();
         _=window.Handle;
-        Report("Start Price Sync captures configured price datasets. Start studies calculates enabled SQL Live Studies independently.");
+        Report("Start captures configured price datasets and calculates enabled SQL Live Studies.");
         Report($"Configuration: {settingsPath}");
         Show();
     }
 
     private void Show() { window.Show(); window.WindowState=FormWindowState.Normal; window.Activate(); }
-
-    private async Task OpenToolsAsync()
-    {
-        try
-        {
-            var toolSettings=SettingsFile.Load(settingsPath);toolSettings.PluginPath=Path.GetFullPath(toolSettings.PluginPath,Path.GetDirectoryName(settingsPath)!);
-            using var dialog=new ToolsForm(toolSettings.ConnectionString,beforeImport:StopForDataChangeAsync,studySettings:toolSettings,logs:logs);
-            dialog.ShowDialog(window);
-        }
-        catch(Exception ex){MessageBox.Show(window,ex.Message,"Tools error");}
-    }
 
     private async Task OpenSettingsAsync()
     {
@@ -175,10 +171,32 @@ internal sealed class TrayContext : ApplicationContext
             {
                 if(JsonSerializer.Serialize(previous)!=JsonSerializer.Serialize(SettingsFile.Load(settingsPath)))
                     await StopForDataChangeAsync("applying saved database or adapter settings");
-                Report("Configuration saved. Start Price Sync / studies to apply it.");
+                Report("Configuration saved. Press Start to apply it.");
             }
         }
         catch(Exception ex){MessageBox.Show(window,ex.Message,"Configuration error");}
+    }
+
+    private async Task ToggleWorkersAsync()
+    {
+        if(togglingWorkers||studiesPaused)return;
+        if(StudyRegenerationForm.HasRunningOperations){Report("Wait for regeneration to finish or cancel it before starting live workers.");return;}
+        togglingWorkers=true;start.Enabled=false;
+        try
+        {
+            if(priceCancellation is not null||monitoring||studiesPaused){await StopPriceSyncAsync();await StopAsync();}
+            else{await StartPriceSyncAsync();await StartAsync();}
+        }
+        finally{togglingWorkers=false;UpdatePriceButton();}
+    }
+
+    private async Task TogglePauseAsync()
+    {
+        if(togglingWorkers||(!monitoring&&!studiesPaused))return;
+        if(StudyRegenerationForm.HasRunningOperations){Report("Wait for regeneration to finish or cancel it before resuming live studies.");return;}
+        togglingWorkers=true;UpdatePriceButton();
+        try{if(studiesPaused)await StartAsync();else await StopAsync(true);}
+        finally{togglingWorkers=false;UpdatePriceButton();}
     }
 
     private Task StartAsync()
@@ -194,7 +212,7 @@ internal sealed class TrayContext : ApplicationContext
             engine.Status+=Report;
             engine.AttentionChanged+=(id,warning)=>SetAttention(id,warning);
             cancellation?.Dispose(); cancellation=new(); var token=cancellation.Token;
-            monitoring=true;
+            studiesPaused=false;monitoring=true;
             start.Enabled=false; pause.Enabled=true;UpdateTray();Report($"Starting SQL Live Studies… Batch size: {settings.StudyBatchSize:N0} bars; checkpoint interval: {settings.CheckpointEveryBars:N0} bars.");
             worker=Task.Run(()=>RunMonitoringAsync(engine,settings,token));
         }
@@ -229,7 +247,7 @@ internal sealed class TrayContext : ApplicationContext
             var settings=SettingsFile.Load(settingsPath);settings.Validate();
             var adapter=new MarketDataAdapterCatalog([new IbkrAdapterFactory(logs)]).Create(settings.Adapter);
             priceCancellation?.Dispose();priceCancellation=new();var token=priceCancellation.Token;
-            liveAdapter=adapter;connectedOnce=false;priceSync.Enabled=false;
+            liveAdapter=adapter;connectedOnce=false;
             Report("Connecting adapter for price sync…");
             priceSyncState.Text="Connecting adapter for price sync…";
             priceWorker=Task.Run(async ()=>
@@ -238,10 +256,10 @@ internal sealed class TrayContext : ApplicationContext
                 {
                     await SettingsFile.MigrateProvidersAsync(settingsPath,settings,settings.ConnectionString,token);
                     await new DataSetMonitoringStore(settings.ConnectionString).EnsureSchemaAsync(token);
-                    await adapter.ConnectAsync(token);
-                    OnUi(()=>{priceRunning=true;connectedOnce=true;priceSync.Enabled=true;UpdatePriceButton();UpdateTray();});
+                    // The streaming engine owns initial connection and automatic retry/reconnect.
+                    OnUi(()=>{priceRunning=true;UpdatePriceButton();UpdateTray();});
                     var sync=new PriceSyncEngine(settings,adapter);sync.Status+=Report;
-                    sync.StateChanged+=message=>OnUi(()=>priceSyncState.Text=message);
+                    sync.StateChanged+=message=>OnUi(()=>{priceSyncState.Text=message;if(adapter.IsConnected){connectedOnce=true;attention.Remove(-1);}UpdatePriceButton();UpdateTray();});
                     sync.AttentionChanged+=(id,warning)=>SetAttention(-10000-id,warning);
                     await sync.RunAsync(token);
                 }
@@ -250,7 +268,7 @@ internal sealed class TrayContext : ApplicationContext
                 finally
                 {
                     try{await adapter.DisposeAsync();}catch(Exception ex){Report($"Price adapter shutdown: {ex.Message}");}
-                    OnUi(()=>{liveAdapter=null;priceRunning=false;priceCancellation?.Dispose();priceCancellation=null;priceSync.Enabled=true;UpdatePriceButton();UpdateTray();});
+                    OnUi(()=>{liveAdapter=null;priceRunning=false;priceCancellation?.Dispose();priceCancellation=null;UpdatePriceButton();UpdateTray();});
                 }
             });
         }
@@ -264,7 +282,7 @@ internal sealed class TrayContext : ApplicationContext
     private async Task StopPriceSyncAsync(string reason="requested by user or application exit")
     {
         if(priceCancellation is null)return;
-        priceSync.Enabled=false;priceCancellation.Cancel();
+        priceCancellation.Cancel();
         if(priceWorker is not null)await priceWorker;
         priceRunning=false;attention.RemoveWhere(id=>id<=-10000||id==-1);
         UpdatePriceButton();UpdateTray();Report($"Price sync stopped: {reason}.");
@@ -273,9 +291,11 @@ internal sealed class TrayContext : ApplicationContext
 
     private void UpdatePriceButton()
     {
-        bool running=priceRunning&&liveAdapter?.IsConnected==true;
-        priceSync.Text=priceRunning?"Stop Price Sync":"Start Price Sync";
-        priceSync.Image=branding.PriceSyncImage(running);
+        start.Enabled=!togglingWorkers&&!studiesPaused; start.Checked=priceCancellation is not null||monitoring||studiesPaused; start.Text=start.Checked?"Stop":"Start";
+        start.Invalidate();
+        pause.Text=studiesPaused?"Resume":"Pause";pause.Image=branding.Image(studiesPaused?"play.png":"pause.png");
+        pause.Enabled=!togglingWorkers&&(monitoring||studiesPaused);
+        pauseMenu.Text=pause.Text;pauseMenu.Image=pause.Image;pauseMenu.Enabled=pause.Enabled;
     }
 
     private void OnUi(Action action)
@@ -296,9 +316,9 @@ internal sealed class TrayContext : ApplicationContext
             _=>monitoring?"FIGMarketLive — connecting":"FIGMarketLive — idle / paused"};
     }
 
-    private async Task StopAsync()
+    private async Task StopAsync(bool pausedByUser=false)
     {
-        monitoring=false;
+        studiesPaused=pausedByUser;monitoring=false;
         if (cancellation is null){attention.RemoveWhere(id=>id>=0||id is -2 or -3);UpdateTray();return;}
         cancellation.Cancel();
         try { if(worker is not null) await worker; }
@@ -311,6 +331,7 @@ internal sealed class TrayContext : ApplicationContext
     {
         if (window.IsDisposed) return;
         if (window.InvokeRequired) { window.BeginInvoke(()=>Report(message)); return; }
+        if(compactLog.Checked){var compact=CompactStatusLog.Format(message);if(compact is null)return;message=compact;}
         if (status.TextLength > 100_000) status.Clear();
         status.AppendText($"{DateTimeOffset.Now:T}  {message}{Environment.NewLine}");
     }

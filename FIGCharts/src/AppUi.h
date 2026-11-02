@@ -3,16 +3,69 @@ enum {
     OpenCsv = 1000, OpenBinary, Refresh, ExitApp, About, Settings, AddStudiesMenu, CopyImage,
     AddTitle, EditSelected, ZoomAll, EnableLegend, DisableLegend, AddFinancial, NextSignal, PreviousSignal, BackgroundRulesMenu, LoadWorkspaceMenu, SaveWorkspaceMenu, SaveWorkspaceAsMenu, NewWorkspaceMenu,
     DefaultType = 1100, ThemeChoice, TimeChoice, ShowLegendSetting, ShowFinancialLegendSetting, ChartTitle,
-    ApplyPreferences, ClosePreferences, SignalReport, CsvExportPath, CsvExportBrowse, OpenDatabase, SettingsTabs, DatabaseConnection, TestDatabase, DatabaseList, LoadDatabase, DatabaseHistory, DatabasePerformance, ShowDatabasePerformance
+    ApplyPreferences, ClosePreferences, SignalReport, CsvExportPath, CsvExportBrowse, OpenDatabase, SettingsTabs, DatabaseConnection, TestDatabase, DatabaseList, LoadDatabase, DatabaseHistory, DatabasePerformance, ShowDatabasePerformance, LiveMode, LivePollInterval, ExtendPricesAndStudies, DatabaseDsn, DatabaseName, DatabaseUser, DatabasePassword, RefreshDsns
 };
 HWND settingsWindow = nullptr;
-std::vector<HWND> generalSettings,databaseSettings;
-void settingsTab(){bool db=TabCtrl_GetCurSel(GetDlgItem(settingsWindow,SettingsTabs))==1;for(auto h:generalSettings)ShowWindow(h,db?SW_HIDE:SW_SHOW);for(auto h:databaseSettings)ShowWindow(h,db?SW_SHOW:SW_HIDE);}
+std::vector<HWND> generalSettings,databaseSettings,liveSettings;
+void settingsTab(){int tab=TabCtrl_GetCurSel(GetDlgItem(settingsWindow,SettingsTabs));for(auto h:generalSettings)ShowWindow(h,tab==0?SW_SHOW:SW_HIDE);for(auto h:databaseSettings)ShowWindow(h,tab==1?SW_SHOW:SW_HIDE);for(auto h:liveSettings)ShowWindow(h,tab==2?SW_SHOW:SW_HIDE);}
+
 int32_t databaseHistoryLimit=0;
+constexpr UINT_PTR LiveTimer=3,LiveResultTimer=4;
+UINT livePollingMilliseconds(){return static_cast<UINT>(preferences.livePollSeconds)*1000;}
+bool liveRetrying=false;
+bool liveMode=false;uint64_t liveGeneration=0,pollGeneration=0;
+std::future<CsvData> liveRequest;std::filesystem::path pollSource;std::wstring pollConnection;
+bool databaseSource(){return currentFile.wstring().starts_with(L"database:")&&!data.time.empty();}
+void stopLiveMode(){liveMode=false;liveRetrying=false;++liveGeneration;if(window){KillTimer(window,LiveTimer);if(!liveRequest.valid())KillTimer(window,LiveResultTimer);}}
+void restoreLiveMode(bool enabled){
+ stopLiveMode();
+ if(enabled&&databaseSource()){liveMode=true;SetTimer(window,LiveTimer,livePollingMilliseconds(),nullptr);}
+}
+void syncLiveMode(){
+ bool enabled=databaseSource();if(!enabled&&liveMode)stopLiveMode();
+ if(auto menu=GetMenu(window)){EnableMenuItem(menu,LiveMode,MF_BYCOMMAND|(enabled?MF_ENABLED:MF_GRAYED));CheckMenuItem(menu,LiveMode,MF_BYCOMMAND|(liveMode?MF_CHECKED:MF_UNCHECKED));}
+}
+void showSignalReport();
+void refreshSignalReport();
+void applyLiveBars(const CsvData& incoming){
+    bool follow=options.panExtra>=0&&options.first+options.count>=data.time.size();double anchor=data.time[std::min(options.first,data.time.size()-1)];
+    auto inspected=selectedBar();bool hadCrosshair=crossVisible;
+    size_t changedFrom=incoming.time.empty()?data.time.size():static_cast<size_t>(std::lower_bound(data.time.begin(),data.time.end(),incoming.time.front())-data.time.begin());
+    auto oldSize=data.time.size();double buffer=std::max(0.0,options.panExtra);
+    auto studies=data.studies.size();
+    if(mergeDatabaseTail(data,incoming)){
+     if(studies!=data.studies.size())restoreStudies(false);
+     if(follow){options.first=data.time.size()>options.count?data.time.size()-options.count:0;options.panExtra=std::max(0.0,buffer-static_cast<double>(data.time.size()-oldSize));pendingExtra=options.panExtra;}
+     else options.first=std::min(static_cast<size_t>(std::lower_bound(data.time.begin(),data.time.end(),anchor)-data.time.begin()),data.time.size()-1);
+     if(hadCrosshair&&inspected>=options.first&&inspected<options.first+std::min(options.count,data.time.size()-options.first)){pinnedCrossBar=inspected;}else {crossVisible=false;pinnedCrossBar=SIZE_MAX;}
+     if(selectedBar()>=changedFrom){legendDisplayBar=SIZE_MAX;std::fill(legendValueBars.begin(),legendValueBars.end(),SIZE_MAX);}
+     refreshFinancialData(true,changedFrom);backgroundCache=calculateBackground(data,backgroundRules);backgroundPreview=false;redraw();
+     if(crossVisible&&!chartPanels.empty())crossPoint.x=chartLeft+chartPanels.front()->getAbsOffsetX()+chartPanels.front()->getXCoor(static_cast<double>((inspected-options.first)/renderedStride));if(signalReportWindow&&IsWindowVisible(signalReportWindow))refreshSignalReport();
+    }
+}
+void liveTick(bool startPoll=true){
+ if(loadingFile||dragging||zoomDragging||verticalDragging||panPending)return;
+ try{
+  if(liveRequest.valid()){
+   if(liveRequest.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready)return;
+   KillTimer(window,LiveResultTimer);auto incoming=liveRequest.get();
+   if(liveMode&&pollGeneration==liveGeneration&&pollSource==currentFile&&pollConnection==preferences.databaseConnection){
+    bool reconnected=liveRetrying;liveRetrying=false;applyLiveBars(incoming);if(reconnected)SetWindowTextW(statusLabel,L"Live Mode connected; caught up to the latest available prices.");
+   }
+  }
+  if(!liveMode||!databaseSource()){if(!liveRequest.valid())KillTimer(window,LiveTimer);return;}
+  if(!startPoll)return;
+  pollSource=currentFile;pollConnection=preferences.databaseConnection;pollGeneration=liveGeneration;
+  int32_t id=std::stoi(currentFile.wstring().substr(9));int64_t from=static_cast<int64_t>(data.time.back());auto connection=pollConnection;
+  liveRequest=std::async(std::launch::async,[connection,id,from]{return databasePrices(connection,id,from,INT64_MAX,0,true);});
+  SetTimer(window,LiveResultTimer,100,nullptr);
+ }catch(const std::exception& e){if(pollGeneration!=liveGeneration||pollSource!=currentFile||!liveMode)return;liveRetrying=true;auto message=L"Live Mode reconnecting (automatic retry): "+fromUtf8(e.what());SetWindowTextW(statusLabel,message.c_str());}
+}
 void loadDatabaseCollection(int32_t id,bool refresh=false){
+ stopLiveMode();
  auto totalStart=DatabaseClock::now();
  {
-  LoadingIndicator indicator(L"Reading all database history and study overrides...");
+  LoadingIndicator indicator(L"Reading all database history and studies...");
   auto connection=preferences.databaseConnection;auto limit=databaseHistoryLimit;
   auto loaded=loadingTask([connection,id,limit]{return databasePrices(connection,id,INT64_MIN,INT64_MAX,limit);});
   auto chartStart=DatabaseClock::now();auto first=options.first;
@@ -34,7 +87,7 @@ void showDatabase(){if(preferences.databaseConnection.empty()){showSettings(fals
 {LoadingIndicator indicator(L"Reading enabled study collections...");auto connection=preferences.databaseConnection;databaseChoices=loadingTask([connection]{return databaseCollections(connection);});}
 if(!databasePicker){WNDCLASSW wc{};wc.lpfnWndProc=databasePickerProc;wc.hInstance=GetModuleHandle(nullptr);wc.lpszClassName=L"FIGDatabasePicker";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);wc.hbrBackground=appBackground();RegisterClassW(&wc);databasePicker=CreateWindowW(wc.lpszClassName,L"Get prices from database - enabled study collections",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU,CW_USEDEFAULT,CW_USEDEFAULT,660,435,window,nullptr,wc.hInstance,nullptr);auto list=CreateWindowW(L"LISTBOX",L"",WS_CHILD|WS_VISIBLE|WS_BORDER|WS_VSCROLL|LBS_NOTIFY|WS_TABSTOP,15,15,610,270,databasePicker,(HMENU)DatabaseList,nullptr,nullptr);SendMessage(list,WM_SETFONT,(WPARAM)font,TRUE);auto label=CreateWindowW(L"STATIC",L"History to load",WS_CHILD|WS_VISIBLE,15,300,140,24,databasePicker,nullptr,nullptr,nullptr);SendMessage(label,WM_SETFONT,(WPARAM)font,TRUE);
  auto history=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST,160,295,210,150,databasePicker,(HMENU)DatabaseHistory,nullptr,nullptr);SendMessage(history,WM_SETFONT,(WPARAM)font,TRUE);for(auto text:{L"All history"})SendMessageW(history,CB_ADDSTRING,0,(LPARAM)text);SendMessage(history,CB_SETCURSEL,0,0);
- auto note=CreateWindowW(L"STATIC",L"All history. Study overrides are applied.",WS_CHILD|WS_VISIBLE,15,340,360,35,databasePicker,nullptr,nullptr,nullptr);SendMessage(note,WM_SETFONT,(WPARAM)font,TRUE);
+ auto note=CreateWindowW(L"STATIC",L"All history. Studies loaded from FIGS v1.",WS_CHILD|WS_VISIBLE,15,340,360,35,databasePicker,nullptr,nullptr,nullptr);SendMessage(note,WM_SETFONT,(WPARAM)font,TRUE);
  auto b=CreateWindowW(L"BUTTON",L"Load selected collection",WS_CHILD|WS_VISIBLE|WS_TABSTOP,385,345,240,30,databasePicker,(HMENU)LoadDatabase,nullptr,nullptr);SendMessage(b,WM_SETFONT,(WPARAM)font,TRUE);}
 SendDlgItemMessage(databasePicker,DatabaseList,LB_RESETCONTENT,0,0);for(auto& c:databaseChoices)SendDlgItemMessageW(databasePicker,DatabaseList,LB_ADDSTRING,0,(LPARAM)c.label.c_str());SendDlgItemMessage(databasePicker,DatabaseList,LB_SETCURSEL,0,0);EnableWindow(GetDlgItem(databasePicker,LoadDatabase),!databaseChoices.empty());ShowWindow(databasePicker,SW_SHOW);SetForegroundWindow(databasePicker);if(databaseChoices.empty())MessageBoxW(databasePicker,L"No enabled study collections found.",L"Database",MB_OK);}
 
@@ -63,6 +116,7 @@ void applyTheme() {
             wchar_t name[32]{}; GetClassNameW(h, name, 32);
             if (_wcsicmp(name, L"Button") == 0) SetWindowSubclass(h, themedButtonProc, 10, 0);
             if(_wcsicmp(name,WC_TABCONTROLW)==0)SetWindowSubclass(h,themedTabProc,11,0);
+            if(_wcsicmp(name,L"Edit")==0)padSingleLineEdit(h);
             if(_wcsicmp(name,WC_LISTVIEWW)==0 || _wcsicmp(name,WC_TREEVIEWW)==0 || _wcsicmp(name,L"ListBox")==0 || _wcsicmp(name,L"Edit")==0)themedScroll::attach(h);
             if(_wcsicmp(name,L"ComboBox")==0){COMBOBOXINFO info{sizeof(info)};if(GetComboBoxInfo(h,&info))themedScroll::attach(info.hwndList);}
             InvalidateRect(h, nullptr, TRUE); return TRUE;
@@ -78,22 +132,41 @@ void applyTheme() {
         ListView_SetBkColor(legendStudies, appBackgroundColor()); ListView_SetTextBkColor(legendStudies, appBackgroundColor()); ListView_SetTextColor(legendStudies, appTextColor());
     }
 }
+constexpr int RecentWorkspaceFirst=2100;
+HMENU workspaceOpenMenu=nullptr;
+void rebuildRecentWorkspaceMenu(){
+ if(!workspaceOpenMenu)return;while(GetMenuItemCount(workspaceOpenMenu)>0)DeleteMenu(workspaceOpenMenu,0,MF_BYPOSITION);
+ AppendMenuW(workspaceOpenMenu,MF_STRING,LoadWorkspaceMenu,L"Browse...");AppendMenuW(workspaceOpenMenu,MF_SEPARATOR,0,nullptr);
+ if(recentWorkspaces.empty())AppendMenuW(workspaceOpenMenu,MF_STRING|MF_GRAYED,0,L"No recent workspaces");
+ for(size_t i=0;i<recentWorkspaces.size();++i){auto path=recentWorkspaces[i].wstring();for(size_t j=0;(j=path.find(L'&',j))!=std::wstring::npos;j+=2)path.insert(j,1,L'&');auto label=std::to_wstring(i+1)+L". "+path;AppendMenuW(workspaceOpenMenu,MF_STRING,RecentWorkspaceFirst+i,label.c_str());}
+ themeMenu(workspaceOpenMenu,false);
+}
 HMENU buildMenu() {
     auto menu = CreateMenu();
     auto section = [&](const wchar_t* name) { auto popup = CreatePopupMenu(); AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(popup), name); return popup; };
     auto item = [](HMENU m, int id, const wchar_t* label) { AppendMenuW(m, MF_STRING, id, label); };
     auto file = section(L"&File"); item(file, OpenCsv, L"Open &CSV..."); item(file, OpenBinary, L"Open &binary..."); item(file, Open, L"Open data..."); item(file, OpenDatabase, L"Get prices from &database...");
-    auto workspaces=CreatePopupMenu();AppendMenuW(file,MF_POPUP,reinterpret_cast<UINT_PTR>(workspaces),L"&Workspace");item(workspaces,NewWorkspaceMenu,L"New Workspace");AppendMenuW(workspaces,MF_SEPARATOR,0,nullptr);item(workspaces,LoadWorkspaceMenu,L"Load Workspace...");item(workspaces,SaveWorkspaceMenu,L"Save Workspace");item(workspaces,SaveWorkspaceAsMenu,L"Save Workspace As...");
+    auto workspaces=CreatePopupMenu();AppendMenuW(file,MF_POPUP,reinterpret_cast<UINT_PTR>(workspaces),L"&Workspace");item(workspaces,NewWorkspaceMenu,L"New Workspace");AppendMenuW(workspaces,MF_SEPARATOR,0,nullptr);workspaceOpenMenu=CreatePopupMenu();if(!testing)readRecentWorkspaces();rebuildRecentWorkspaceMenu();AppendMenuW(workspaces,MF_POPUP,reinterpret_cast<UINT_PTR>(workspaceOpenMenu),L"Open Workspace");item(workspaces,SaveWorkspaceMenu,L"Save Workspace");item(workspaces,SaveWorkspaceAsMenu,L"Save Workspace As...");
     item(file, Export, L"Export &PNG..."); item(file, Refresh, L"&Refresh data"); AppendMenu(file, MF_SEPARATOR, 0, nullptr); item(file, ExitApp, L"E&xit");
     auto edit = section(L"&Edit"); item(edit, AddStudiesMenu, L"Add &Legend..."); item(edit, AddFinancial, L"Add &Financial Legend..."); item(edit, BackgroundRulesMenu, L"Background color rules..."); item(edit, CopyImage, L"&Copy chart image"); AppendMenu(edit, MF_SEPARATOR, 0, nullptr); item(edit, Settings, L"&Settings...");
     auto view = section(L"&View"); item(view, ZoomIn, L"Zoom &in"); item(view, ZoomOut, L"Zoom &out"); item(view, ZoomAll, L"Zoom &all");
     AppendMenu(view, MF_SEPARATOR, 0, nullptr);
     item(view, Latest, L"Go to &end"); item(view, Goto, L"Go to date/time..."); item(view, PreviousSignal, L"Go to Previous Signal"); item(view, NextSignal, L"Go to Next Signal"); AppendMenu(view, MF_SEPARATOR, 0, nullptr); item(view, EnableLegend, L"Enable legend"); item(view, DisableLegend, L"Disable legend");
-    item(view, SignalReport, L"Signal performance report...");item(view,DatabasePerformance,L"Database load performance...");
+    item(view, SignalReport, L"Signal performance report...");item(view,DatabasePerformance,L"Database load performance...");item(view,LiveMode,L"Live Mode");
     auto help = section(L"&Help"); item(help, About, L"&About FIGCharts"); return menu;
 }
 std::wstring controlText(HWND parent, int id) {
     auto h = GetDlgItem(parent, id); int length = GetWindowTextLengthW(h); std::wstring text(length + 1, L'\0'); GetWindowTextW(h, text.data(), length + 1); text.resize(length); return text;
+}
+bool populatingDatabaseSettings=false;
+std::wstring databaseDraftConnection;
+void updateDatabaseConnectionDraft(HWND parent){
+ if(populatingDatabaseSettings)return;
+ databaseDraftConnection=databaseConnectionString(controlText(parent,DatabaseDsn),controlText(parent,DatabaseName),controlText(parent,DatabaseUser),controlText(parent,DatabasePassword));
+ SetDlgItemTextW(parent,DatabaseConnection,maskedDatabaseConnection(databaseDraftConnection).c_str());
+}
+void refreshDatabaseDsns(HWND parent){
+ auto selected=controlText(parent,DatabaseDsn);auto values=availableDatabaseDsns();populatingDatabaseSettings=true;SendDlgItemMessage(parent,DatabaseDsn,CB_RESETCONTENT,0,0);for(auto& value:values)SendDlgItemMessageW(parent,DatabaseDsn,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(value.c_str()));SetDlgItemTextW(parent,DatabaseDsn,selected.c_str());populatingDatabaseSettings=false;
 }
 LRESULT CALLBACK settingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     try {
@@ -102,11 +175,20 @@ LRESULT CALLBACK settingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if(msg==WM_NOTIFY && reinterpret_cast<NMHDR*>(lp)->idFrom==SettingsTabs && reinterpret_cast<NMHDR*>(lp)->code==TCN_SELCHANGE){settingsTab();return 0;}
         if (msg == WM_COMMAND) {
             int id = LOWORD(wp);
-            if(id==TestDatabase){LoadingIndicator indicator(L"Testing database connection...");auto connection=controlText(hwnd,DatabaseConnection);loadingTask([connection]{Database db(connection);db.query(L"SELECT 1");return true;});MessageBoxW(hwnd,L"Connection successful.",L"Database",MB_OK);return 0;}
+            if(id==RefreshDsns){refreshDatabaseDsns(hwnd);return 0;}
+            if(((id==DatabaseDsn)&&(HIWORD(wp)==CBN_EDITCHANGE||HIWORD(wp)==CBN_SELCHANGE))||((id==DatabaseName||id==DatabaseUser||id==DatabasePassword)&&HIWORD(wp)==EN_CHANGE)){
+                if(id==DatabaseDsn&&HIWORD(wp)==CBN_SELCHANGE&&!populatingDatabaseSettings){auto combo=GetDlgItem(hwnd,id);int selection=int(SendMessage(combo,CB_GETCURSEL,0,0));wchar_t text[SQL_MAX_DSN_LENGTH+1]{};if(selection>=0){SendMessageW(combo,CB_GETLBTEXT,selection,reinterpret_cast<LPARAM>(text));populatingDatabaseSettings=true;SetWindowTextW(combo,text);populatingDatabaseSettings=false;}}
+                updateDatabaseConnectionDraft(hwnd);return 0;
+            }
+            if(id==TestDatabase){LoadingIndicator indicator(L"Testing database connection...");auto connection=databaseDraftConnection;loadingTask([connection]{Database db(connection);db.query(L"SELECT 1");return true;});MessageBoxW(hwnd,L"Connection successful.",L"Database",MB_OK);return 0;}
             if(id==CsvExportBrowse){auto path=chooseSignalCsvPath();if(!path.empty())SetDlgItemTextW(hwnd,CsvExportPath,path.c_str());return 0;}
             if (id == ClosePreferences || id == IDCANCEL) { ShowWindow(hwnd, SW_HIDE); return 0; }
             if (id == ApplyPreferences || id == IDOK) {
-                preferences.databaseConnection=controlText(hwnd,DatabaseConnection);
+                auto intervalText=controlText(hwnd,LivePollInterval);if(intervalText.empty()||intervalText.size()>5||intervalText.find_first_not_of(L"0123456789")!=std::wstring::npos)throw std::runtime_error("Polling interval must be a whole number from 1 to 86400 seconds.");
+                int interval=std::stoi(intervalText);if(interval<1||interval>86400)throw std::runtime_error("Polling interval must be from 1 to 86400 seconds.");
+                preferences.livePollSeconds=interval;preferences.extendPricesAndStudies=SendDlgItemMessage(hwnd,ExtendPricesAndStudies,BM_GETCHECK,0,0)==BST_CHECKED;
+                if(liveMode)SetTimer(window,LiveTimer,livePollingMilliseconds(),nullptr);
+                preferences.databaseConnection=databaseDraftConnection;
                 preferences.showDatabasePerformance=SendDlgItemMessage(hwnd,ShowDatabasePerformance,BM_GETCHECK,0,0)==BST_CHECKED;
                 signalCsvPath=controlText(hwnd,CsvExportPath);
                 preferences.chartType = static_cast<int>(SendDlgItemMessage(hwnd, DefaultType, CB_GETCURSEL, 0, 0));
@@ -150,13 +232,35 @@ void showSettings(bool focusTitle = false) {
         child(L"STATIC",L"Signal report CSV",0,20,275,160,24);
         child(L"EDIT",L"",CsvExportPath,185,270,360,26,WS_BORDER|ES_AUTOHSCROLL|ES_READONLY);
         child(L"BUTTON",L"Change...",CsvExportBrowse,555,270,90,26,WS_TABSTOP);
-        auto tabs=CreateWindowW(WC_TABCONTROLW,L"",WS_CHILD|WS_VISIBLE,10,5,660,32,settingsWindow,(HMENU)SettingsTabs,nullptr,nullptr);SendMessage(tabs,WM_SETFONT,(WPARAM)font,TRUE);TCITEMW item{};item.mask=TCIF_TEXT;item.pszText=(wchar_t*)L"General";TabCtrl_InsertItem(tabs,0,&item);item.pszText=(wchar_t*)L"Database";TabCtrl_InsertItem(tabs,1,&item);
-        size_t start=generalSettings.size();child(L"STATIC",L"ODBC connection string",0,20,25,610,24);child(L"EDIT",L"",DatabaseConnection,20,55,625,28,WS_BORDER|ES_AUTOHSCROLL|ES_PASSWORD|WS_TABSTOP);child(L"STATIC",L"Driver={ODBC Driver 18 for SQL Server};Server=...;Database=...;Trusted_Connection=Yes;\nStored locally in application preferences.",0,20,100,625,60);child(L"BUTTON",L"Test connection",TestDatabase,20,180,170,30,WS_TABSTOP);child(L"BUTTON",L"Show performance report after database load / refresh",ShowDatabasePerformance,20,230,625,26,BS_AUTOCHECKBOX|WS_TABSTOP);databaseSettings.assign(generalSettings.begin()+start,generalSettings.end());generalSettings.resize(start);
+        auto tabs=CreateWindowW(WC_TABCONTROLW,L"",WS_CHILD|WS_VISIBLE,10,5,660,32,settingsWindow,(HMENU)SettingsTabs,nullptr,nullptr);SendMessage(tabs,WM_SETFONT,(WPARAM)font,TRUE);TCITEMW item{};item.mask=TCIF_TEXT;item.pszText=(wchar_t*)L"General";TabCtrl_InsertItem(tabs,0,&item);item.pszText=(wchar_t*)L"Database";TabCtrl_InsertItem(tabs,1,&item);item.pszText=(wchar_t*)L"Live Mode";TabCtrl_InsertItem(tabs,2,&item);
+        size_t start=generalSettings.size();
+        child(L"STATIC",L"ODBC data source (DSN)",0,20,15,165,24);child(L"COMBOBOX",L"",DatabaseDsn,185,10,360,180,CBS_DROPDOWN|WS_VSCROLL|WS_TABSTOP);child(L"BUTTON",L"Refresh",RefreshDsns,555,10,90,28,WS_TABSTOP);
+        child(L"STATIC",L"Database",0,20,55,160,24);child(L"EDIT",L"",DatabaseName,185,50,460,28,WS_BORDER|ES_AUTOHSCROLL|WS_TABSTOP);
+        child(L"STATIC",L"Username",0,20,95,160,24);child(L"EDIT",L"",DatabaseUser,185,90,460,28,WS_BORDER|ES_AUTOHSCROLL|WS_TABSTOP);
+        child(L"STATIC",L"Password",0,20,135,160,24);child(L"EDIT",L"",DatabasePassword,185,130,460,28,WS_BORDER|ES_AUTOHSCROLL|ES_PASSWORD|WS_TABSTOP);
+        child(L"BUTTON",L"Test connection",TestDatabase,185,170,170,30,WS_TABSTOP);
+        child(L"STATIC",L"Connection string",0,20,215,160,24);child(L"EDIT",L"",DatabaseConnection,185,210,460,28,WS_BORDER|ES_AUTOHSCROLL|ES_READONLY);
+        child(L"STATIC",L"Choose a 64-bit user/system DSN. Database may be left blank to use its default.",0,20,250,625,25);
+        child(L"BUTTON",L"Show performance report after database load / refresh",ShowDatabasePerformance,20,280,625,26,BS_AUTOCHECKBOX|WS_TABSTOP);
+        databaseSettings.assign(generalSettings.begin()+start,generalSettings.end());generalSettings.resize(start);
+        start=generalSettings.size();
+        child(L"STATIC",L"Polling interval (seconds)",0,20,25,230,24);child(L"EDIT",L"1",LivePollInterval,260,20,110,28,WS_BORDER|ES_NUMBER|ES_AUTOHSCROLL|WS_TABSTOP);
+        child(L"STATIC",L"Whole seconds, from 1 to 86400. Default: 1 second.",0,20,65,625,26);
+        child(L"BUTTON",L"Extend Prices and Studies",ExtendPricesAndStudies,20,110,400,26,BS_AUTOCHECKBOX|WS_TABSTOP);
+        child(L"STATIC",L"Reserved for future use. This flag is saved but does not change chart behavior yet.",0,20,150,625,45);
+        liveSettings.assign(generalSettings.begin()+start,generalSettings.end());generalSettings.resize(start);
         child(L"BUTTON", L"Apply settings", ApplyPreferences, 395, 325, 120, 30, BS_DEFPUSHBUTTON | WS_TABSTOP);
         child(L"BUTTON", L"Close", ClosePreferences, 525, 325, 120, 30, WS_TABSTOP);
     }
+    SetDlgItemTextW(settingsWindow,LivePollInterval,std::to_wstring(preferences.livePollSeconds).c_str());SendDlgItemMessage(settingsWindow,ExtendPricesAndStudies,BM_SETCHECK,preferences.extendPricesAndStudies?BST_CHECKED:BST_UNCHECKED,0);
     SendDlgItemMessage(settingsWindow,ShowDatabasePerformance,BM_SETCHECK,preferences.showDatabasePerformance?BST_CHECKED:BST_UNCHECKED,0);
-    SetDlgItemTextW(settingsWindow,DatabaseConnection,preferences.databaseConnection.c_str());if(focusTitle)TabCtrl_SetCurSel(GetDlgItem(settingsWindow,SettingsTabs),0);settingsTab();
+    populatingDatabaseSettings=true;databaseDraftConnection=preferences.databaseConnection;auto fields=odbcFields(databaseDraftConnection);
+    SetDlgItemTextW(settingsWindow,DatabaseDsn,fields.contains(L"DSN")?fields[L"DSN"].c_str():L"FIGAutoTrader");
+    SetDlgItemTextW(settingsWindow,DatabaseName,fields.contains(L"DATABASE")?fields[L"DATABASE"].c_str():fields[L"INITIAL CATALOG"].c_str());
+    SetDlgItemTextW(settingsWindow,DatabaseUser,fields.contains(L"UID")?fields[L"UID"].c_str():fields[L"USER ID"].c_str());
+    SetDlgItemTextW(settingsWindow,DatabasePassword,fields.contains(L"PWD")?fields[L"PWD"].c_str():fields[L"PASSWORD"].c_str());
+    SetDlgItemTextW(settingsWindow,DatabaseConnection,maskedDatabaseConnection(databaseDraftConnection).c_str());populatingDatabaseSettings=false;
+    refreshDatabaseDsns(settingsWindow);if(focusTitle)TabCtrl_SetCurSel(GetDlgItem(settingsWindow,SettingsTabs),0);settingsTab();
     SendDlgItemMessage(settingsWindow, DefaultType, CB_SETCURSEL, preferences.chartType, 0);
     SetDlgItemTextW(settingsWindow,CsvExportPath,signalCsvPath.c_str());
     SendDlgItemMessage(settingsWindow, ThemeChoice, CB_SETCURSEL, preferences.dark ? 1 : 0, 0);
@@ -209,6 +313,7 @@ HGLOBAL chartClipboardDib() {
     return memory;
 }
 bool menuCommand(int id) {
+    if(id>=RecentWorkspaceFirst&&id<RecentWorkspaceFirst+10){auto index=static_cast<size_t>(id-RecentWorkspaceFirst);if(index<recentWorkspaces.size()){auto path=recentWorkspaces[index];if(confirmWorkspaceSave())loadWorkspace(path);}return true;}
     if(id==ZoomAll || id==ZoomIn || id==ZoomOut || id==Latest){options.panExtra=0;pendingExtra=0;}
     switch (id) {
     case SignalReport: showSignalReport(); return true;
@@ -219,6 +324,7 @@ bool menuCommand(int id) {
     case NextSignal: navigateSignal(true); return true;
     case PreviousSignal: navigateSignal(false); return true;
     case OpenCsv: case OpenBinary: { auto path = choose(false, id == OpenCsv ? 3 : 2); if (!path.empty()) load(path); return true; }
+    case LiveMode: if(databaseSource()){restoreLiveMode(!liveMode);syncToolbar();}return true;
     case DatabasePerformance: MessageBoxW(window,lastDatabasePerformance.report().c_str(),L"Database load performance",MB_OK);return true;
     case OpenDatabase: showDatabase();return true;
     case Refresh: if(currentFile.wstring().starts_with(L"database:")){auto source=currentFile.wstring();databaseHistoryLimit=0;loadDatabaseCollection(std::stoi(source.substr(9)),true);return true;} if (!currentFile.empty()) { auto first = options.first;auto active=options.activeStudy;saveStudies(); load(currentFile,false);options.activeStudy=active; options.first = std::min(first, data.time.size() > options.count ? data.time.size() - options.count : 0); redraw(); } return true;

@@ -104,13 +104,13 @@ public sealed class StudyHistoryStore(string connectionString)
         using(var bulk=new SqlBulkCopy(connection,SqlBulkCopyOptions.Default,tx){DestinationTableName="#Expected",BulkCopyTimeout=new SqlConnectionStringBuilder(connectionString).CommandTimeout})
         {foreach(DataColumn column in all.Columns)bulk.ColumnMappings.Add(column.ColumnName,column.ColumnName);await bulk.WriteToServerAsync(all,ct);}
         using(timing.Stage("Create results staging"))
-        await using (var create = new SqlCommand("SELECT TOP (0) RawTime,[Open],High,Low,[Close],Volume,Studies,StudiesOverride INTO #Bars FROM dbo.StudyHistory",connection,tx))
+        await using (var create = new SqlCommand("SELECT TOP (0) RawTime,[Open],High,Low,[Close],Volume,Studies INTO #Bars FROM dbo.StudyHistory",connection,tx))
             await create.ExecuteNonQueryAsync(ct);
         var table = new DataTable();
         table.Columns.Add("RawTime",typeof(long));
         foreach (var name in new[]{"Open","High","Low","Close"}) table.Columns.Add(name,typeof(decimal));
-        table.Columns.Add("Volume",typeof(int)); table.Columns.Add("Studies",typeof(byte[])); table.Columns.Add("StudiesOverride",typeof(byte[]));
-        foreach (var b in bars) table.Rows.Add(b.Price.RawTime,b.Price.Open,b.Price.High,b.Price.Low,b.Price.Close,b.Price.Volume,b.Studies,(object?)b.StudiesOverride??DBNull.Value);
+        table.Columns.Add("Volume",typeof(int)); table.Columns.Add("Studies",typeof(byte[]));
+        foreach (var b in bars) table.Rows.Add(b.Price.RawTime,b.Price.Open,b.Price.High,b.Price.Low,b.Price.Close,b.Price.Volume,b.Studies);
         using(timing.Stage("Bulk study results"))
         using (var bulk = new SqlBulkCopy(connection,SqlBulkCopyOptions.Default,tx))
         {
@@ -126,18 +126,17 @@ public sealed class StudyHistoryStore(string connectionString)
                 SELECT 1 FROM dbo.StudyHistory s WHERE s.StudyColId=@Id AND s.RawTime=b.RawTime AND s.[Open]=b.[Open] AND s.High=b.High AND s.Low=b.Low AND s.[Close]=b.[Close] AND s.Volume=b.Volume
                 AND DATALENGTH(s.Studies)>=10 AND SUBSTRING(s.Studies,1,4)=0x46494753))
                 THROW 51024,'Published checkpoint prefix changed during calculation. Retry recovery.',1;
-            UPDATE s SET [Open]=b.[Open],High=b.High,Low=b.Low,[Close]=b.[Close],Volume=b.Volume,Studies=b.Studies,StudiesOverride=b.StudiesOverride,StudiesBaseDefinitionHash=@BaseDefinition,
+            UPDATE s SET [Open]=b.[Open],High=b.High,Low=b.Low,[Close]=b.[Close],Volume=b.Volume,Studies=b.Studies,
                 CheckpointState=NULL,CheckpointSavedAt=NULL,MarketLivePrefixCount=NULL,MarketLivePrefixHash=NULL,MarketLiveDefinitionHash=@Definition
             FROM dbo.StudyHistory s JOIN #Bars b ON s.RawTime=b.RawTime WHERE s.StudyColId=@Id AND
                 (s.CheckpointState IS NOT NULL OR s.CheckpointSavedAt IS NOT NULL OR EXISTS(
-                SELECT s.[Open],s.High,s.Low,s.[Close],s.Volume,s.Studies,s.StudiesOverride,s.MarketLiveDefinitionHash,s.StudiesBaseDefinitionHash EXCEPT
-                SELECT b.[Open],b.High,b.Low,b.[Close],b.Volume,b.Studies,b.StudiesOverride,@Definition,@BaseDefinition));
-            INSERT dbo.StudyHistory(StudyColId,RawTime,[Open],High,Low,[Close],Volume,Studies,StudiesOverride,MarketLiveDefinitionHash,StudiesBaseDefinitionHash)
-                SELECT @Id,b.RawTime,b.[Open],b.High,b.Low,b.[Close],b.Volume,b.Studies,b.StudiesOverride,@Definition,@BaseDefinition FROM #Bars b
+                SELECT s.[Open],s.High,s.Low,s.[Close],s.Volume,s.Studies,s.MarketLiveDefinitionHash EXCEPT
+                SELECT b.[Open],b.High,b.Low,b.[Close],b.Volume,b.Studies,@Definition));
+            INSERT dbo.StudyHistory(StudyColId,RawTime,[Open],High,Low,[Close],Volume,Studies,MarketLiveDefinitionHash)
+                SELECT @Id,b.RawTime,b.[Open],b.High,b.Low,b.[Close],b.Volume,b.Studies,@Definition FROM #Bars b
                 WHERE NOT EXISTS(SELECT 1 FROM dbo.StudyHistory s WHERE s.StudyColId=@Id AND s.RawTime=b.RawTime);
             """, connection,tx);
         publish.Parameters.AddWithValue("@Id",monitor.StudyCol.Id);
-        publish.Parameters.AddWithValue("@BaseDefinition",CheckpointReplay.DefinitionHash(SqlMonitorLoader.Identity(monitor)));
         publish.Parameters.Add("@Definition",SqlDbType.VarBinary,32).Value=(object?)run?.DefinitionHash??DBNull.Value;
         publish.Parameters.Add("@Prefix",SqlDbType.BigInt).Value=prefix>0?expected[prefix-1].RawTime:DBNull.Value;
         using(timing.Stage("StudyHistory validation + outputs upsert"))await publish.ExecuteNonQueryAsync(ct);

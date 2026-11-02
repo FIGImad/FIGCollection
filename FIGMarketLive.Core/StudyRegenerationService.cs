@@ -21,13 +21,14 @@ public sealed class StudyRegenerationService(MarketLiveSettings settings,ILogger
         var catalog=await new StudyConfigurationStore(settings.ConnectionString).ReadAsync(ct);
         return catalog.ColTypes.Select(t=>new RegenerationChoice(t.Type,catalog.Studies.Count(s=>s.ColType==t.Type),catalog.Studies.Count(s=>s.ColType==t.Type&&s.Enabled),plugins.Registrations.Any(p=>p.ColType.Equals(t.Type,StringComparison.OrdinalIgnoreCase)),string.Join("; ",plugins.Rows.Where(p=>p.Type==t.Type&&p.Status!="Loaded").Select(p=>p.Error)))).OrderBy(t=>t.ColType).ToList();
     }
-    public async Task RunAsync(IReadOnlyList<string> types,IProgress<RegenerationProgress> progress,CancellationToken ct,bool full=false,bool overridesOnly=false)
+    public async Task RunAsync(IReadOnlyList<string> types,IProgress<RegenerationProgress> progress,CancellationToken ct,bool full=false,int? studyColId=null)
     {
         settings.Validate();string cs=settings.StudyConnectionString();var plugins=MarketLivePlugins.Discover(settings.PluginPath);
         await MarketLivePlugins.SyncAsync(cs,plugins,ct);await new MarketLiveCheckpointStore(cs).EnsureSchemaAsync(ct);await new StudyRegenerationStore(cs).EnsureSchemaAsync(ct);
         var all=await new SqlMonitorLoader(cs).LoadAsync(ct,true);var catalog=await new StudyConfigurationStore(cs).ReadAsync(ct);
         var selected=types.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var configured=catalog.Studies.Where(s=>s.Enabled&&selected.Contains(s.ColType)).OrderBy(s=>s.OrderSeq).ThenBy(s=>s.Id).ToList();
+        var configured=catalog.Studies.Where(s=>(studyColId is null?s.Enabled:s.Id==studyColId)&&selected.Contains(s.ColType)).OrderBy(s=>s.OrderSeq).ThenBy(s=>s.Id).ToList();
+        if(studyColId is not null&&configured.Count!=1)throw new InvalidDataException("The selected StudyCol no longer exists or its collection type changed. Refresh Study Collections.");
         var totals=selected.ToDictionary(t=>t,t=>configured.Count(s=>s.ColType.Equals(t,StringComparison.OrdinalIgnoreCase)),StringComparer.OrdinalIgnoreCase);
         var indices=selected.ToDictionary(t=>t,_=>0,StringComparer.OrdinalIgnoreCase);
         var failed=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -49,17 +50,23 @@ public sealed class StudyRegenerationService(MarketLiveSettings settings,ILogger
                 string reason=registration is null?"Plugin is not available. Check Collection Types.":all.Issues.FirstOrDefault(i=>i.StudyColId==study.Id)?.Message??"No compatible source dataset.";
                 Fail(type,study.Id,reason);progress.Report(new(type,study.Id,0,0,"Failed",reason,index,total));continue;
             }
-            try{await RegenerateMonitorAsync(monitor,registration,p=>progress.Report(p with{CollectionIndex=index,CollectionCount=total}),ct,validation:StudyPriceValidation.RegenerationTail,full:full,overridesOnly:overridesOnly);}
+            try{await RegenerateMonitorAsync(monitor,registration,p=>progress.Report(p with{CollectionIndex=index,CollectionCount=total}),ct,validation:StudyPriceValidation.RegenerationTail,full:full);}
             catch(OperationCanceledException)when(ct.IsCancellationRequested){throw;}
             catch(Exception ex){Fail(type,study.Id,ex.Message,ex);progress.Report(new(type,study.Id,0,0,"Failed",ex.Message,index,total));}
         }
         foreach(string type in selected)
-            progress.Report(new(type,0,0,0,failed.Contains(type)?"Failed":"Completed",totals[type]==0?"No enabled StudyCol rows configured.":failed.Contains(type)?string.Join(Environment.NewLine,failures[type]):$"Regenerated {totals[type]} enabled StudyCol(s).",totals[type],totals[type]));
+            progress.Report(new(type,0,0,0,failed.Contains(type)?"Failed":"Completed",totals[type]==0?"No enabled StudyCol rows configured.":failed.Contains(type)?string.Join(Environment.NewLine,failures[type]):$"Regenerated {totals[type]} StudyCol(s).",totals[type],totals[type]));
     }
-    public async Task RegenerateMonitorAsync(CollectionMonitor monitor,StudyPluginRegistration registration,Action<RegenerationProgress> progress,CancellationToken ct,PriceSnapshot? supplied=null,bool resumeExisting=false,StudyPriceValidation validation=StudyPriceValidation.Full,bool full=false,bool overridesOnly=false)
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Connection,int Id),byte> running=new();
+    public async Task RegenerateMonitorAsync(CollectionMonitor monitor,StudyPluginRegistration registration,Action<RegenerationProgress> progress,CancellationToken ct,PriceSnapshot? supplied=null,bool resumeExisting=false,StudyPriceValidation validation=StudyPriceValidation.Full,bool full=false)
     {
-        if(overridesOnly&&(full||!StudyLayers.Applies(monitor.StudyCol.ColType)))throw new InvalidDataException("L2 overrides only cannot be combined with Full and requires the L2 collection.");
-        if(overridesOnly)validation=StudyPriceValidation.RegenerationTail;
+        var key=(new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(settings.StudyConnectionString()).ConnectionString,monitor.StudyCol.Id);
+        if(!running.TryAdd(key,0))throw new InvalidOperationException($"StudyCol {monitor.StudyCol.Id} is already being regenerated. Wait for that run to finish.");
+        try{await RegenerateMonitorCoreAsync(monitor,registration,progress,ct,supplied,resumeExisting,validation,full);}
+        finally{running.TryRemove(key,out _);}
+    }
+    private async Task RegenerateMonitorCoreAsync(CollectionMonitor monitor,StudyPluginRegistration registration,Action<RegenerationProgress> progress,CancellationToken ct,PriceSnapshot? supplied,bool resumeExisting,StudyPriceValidation validation,bool full)
+    {
         if(validation is not (StudyPriceValidation.Full or StudyPriceValidation.RegenerationTail))throw new ArgumentOutOfRangeException(nameof(validation));
         string cs=settings.StudyConnectionString();var store=new StudyHistoryStore(cs);var history=new MarketLiveCheckpointStore(cs);var regeneration=new StudyRegenerationStore(cs);await regeneration.EnsureSchemaAsync(ct);
         StudyWriteTiming? lastWrite=null;
@@ -78,29 +85,20 @@ public sealed class StudyRegenerationService(MarketLiveSettings settings,ILogger
             Report(0,0,"Reading","Reading source prices…");var source=supplied??await store.ReadAsync(monitor,ct,true);
             var prices=monitor.SourceInterval.Id==monitor.Interval.Id?source.Prices:PriceBarAggregation.Build(source.Prices,monitor.SourceInterval,monitor.Interval,ct);
             if(prices.Count==0)throw new InvalidDataException("The source dataset has no prices.");
-            int tailStart=Math.Max(0,prices.Count-10);
-            int calculationEnd=overridesOnly?tailStart:prices.Count;
-            IReadOnlyList<FIGCommon.Models.PriceDataRS> storedPrices=overridesOnly?prices.Take(tailStart).ToArray():prices;
             int validationStart=validation==StudyPriceValidation.Full?0:Math.Max(0,prices.Count-100);
             string validationMessage=validation==StudyPriceValidation.Full?"Price validation: full source validation for live updates.":$"Price validation: last {prices.Count-validationStart:N0} study bars only; historical comparisons and final full-history validation are skipped.";
             logs.CreateLogger<StudyRegenerationService>().LogInformation("StudyCol {StudyColId}: {Validation}",id,validationMessage);Report(0,prices.Count,"Reading",validationMessage);
             var context=new StudyCollectionContext(monitor.StudyCol,monitor.Ticker,monitor.Interval,logs);
-            StoredStudyInputs? stored=overridesOnly?new(cs,id,CheckpointReplay.DefinitionHash(SqlMonitorLoader.Identity(monitor)),prices[tailStart].RawTime,Math.Max(0,Math.Min(100,prices.Count)-(prices.Count-tailStart))):null;
-            byte[]? baseFingerprint=stored is null?null:await stored.FingerprintAsync(storedPrices,ct);
-            StudyColBase Create()=>StudyLayers.Configure(registration.Factory.Create(context),stored is null?null:stored.Read);
+            StudyColBase Create()=>registration.Factory.Create(context);
             var collection=Create();bool supports=settings.CheckpointsEnabled&&collection.SupportsCheckpoint;
             byte[] definition=CheckpointReplay.DefinitionHash(SqlMonitorLoader.Identity(monitor)+"|"+registration.Version+"|"+registration.Factory.GetType().Module.ModuleVersionId+"|"+typeof(StudyColBase).Module.ModuleVersionId);
-            byte[] fullDefinition=definition;
-            var tailStore=new StudyTailCheckpointStore(cs);
-            StudyColBase? tailCollection=overridesOnly?await tailStore.PrepareAsync(monitor,()=>StudyLayers.Configure(registration.Factory.Create(context)),prices,tailStart,fullDefinition,settings.CheckpointsEnabled,message=>Report(0,prices.Count,"Preparing tail",message),ct):null;
-            if(baseFingerprint is not null)definition=CheckpointReplay.DefinitionHash(Convert.ToHexString(definition)+"|Study_L2-hybrid-v2|"+Convert.ToHexString(baseFingerprint));
             var state=full?null:await regeneration.StateAsync(id,ct);bool resume=state is not null&&(state.Status!="Completed"||resumeExisting)&&state.Definition.AsSpan().SequenceEqual(definition);
             ownsProgress=resume&&state!.Status!="Completed";
-            var candidates=!full&&(resume||resumeExisting)&&supports?await regeneration.CandidatesAsync(id,definition,resume?Math.Min(state!.Completed,overridesOnly?tailStart:prices.Count-1):overridesOnly?tailStart:prices.Count-1,ct):[];
+            var candidates=!full&&(resume||resumeExisting)&&supports?await regeneration.CandidatesAsync(id,definition,resume?Math.Min(state!.Completed,prices.Count-1):prices.Count-1,ct):[];
             var counts=candidates.Select(c=>c.Count).ToHashSet();
             for(int n=settings.CheckpointEveryBars;n<prices.Count;n+=settings.CheckpointEveryBars)counts.Add(n);
             for(int n=settings.StudyBatchSize;n<prices.Count;n+=settings.StudyBatchSize)counts.Add(n);
-            counts.Add(prices.Count);if(tailStart>0)counts.Add(tailStart);if(prices.Count>1)counts.Add(prices.Count-1);if(resume&&state!.Completed<=prices.Count)counts.Add(state.Completed);
+            counts.Add(prices.Count);if(prices.Count>1)counts.Add(prices.Count-1);if(resume&&state!.Completed<=prices.Count)counts.Add(state.Completed);
             var hashes=CheckpointReplay.PrefixHashes(prices,counts,ct);
             int start=0,skip=0;
             foreach(var candidate in candidates)
@@ -113,31 +111,27 @@ public sealed class StudyRegenerationService(MarketLiveSettings settings,ILogger
                 }
                 catch(Exception ex)when(ex is System.Text.Json.JsonException or InvalidDataException or InvalidOperationException or ArgumentException or NotSupportedException){collection=Create();}
             }
-            if(resume&&!supports&&state!.Completed<=calculationEnd&&hashes.TryGetValue(state.Completed,out var prior)&&state.PrefixHash is not null&&prior.AsSpan().SequenceEqual(state.PrefixHash))skip=state.Completed;
+            if(resume&&!supports&&state!.Completed<=prices.Count&&hashes.TryGetValue(state.Completed,out var prior)&&state.PrefixHash is not null&&prior.AsSpan().SequenceEqual(state.PrefixHash))skip=state.Completed;
             bool additional=false;for(int n=skip+settings.StudyBatchSize;n<prices.Count;n+=settings.StudyBatchSize)additional|=counts.Add(n);
             if(additional)hashes=CheckpointReplay.PrefixHashes(prices,counts,ct);
             Report(skip,prices.Count,start>0?"Resuming":"Calculating",start>0?$"Restored checkpoint after {start:N0} committed bars.":skip>0?"Replaying the committed prefix to rebuild DLL state; existing batches are retained.":!supports?"Full regeneration; checkpointing is disabled or unsupported, so interrupted state must be replayed.":"Full regeneration from the first source bar.");
-            StudyCheckpointPayload? pendingTailState=null;
             var processing=new StudyProcessingTiming();
             var batch=new List<EncodedStudyBar>();var checkpoints=new List<LiveCheckpoint>();long checkpointBytes=0;bool reset=skip==0,beginRun=true;int rawIndex=0;
-            using var encoder=new StudyLayers.Encoder();
-            using var overrideEncoder=new StudyBinaryCodec.Encoder();
+            using var encoder=new StudyBinaryCodec.Encoder();
             var calculator=new StudyBatchCalculator(collection,ct);
             int chunkStart=start;
-            while(chunkStart<calculationEnd)
+            while(chunkStart<prices.Count)
             {
                 int end=StudyBatchCalculator.NextEnd(chunkStart,prices.Count,skip,settings.StudyBatchSize,settings.CheckpointEveryBars,supports);
-                if(chunkStart<tailStart)end=Math.Min(end,tailStart);
-                if(stored is not null)await stored.PrepareAsync(storedPrices,chunkStart,Math.Max(settings.StudyBatchSize,StudyBatchCalculator.MaximumChunkBars),ct);
                 long started=Stopwatch.GetTimestamp();var outputs=calculator.Calculate(prices,chunkStart,end);processing.Calculation(started,end-chunkStart);
                 if(end<=skip)
                 {if(end==skip||end%settings.StudyBatchSize==0)Report(skip,prices.Count,"Rebuilding state",$"Replayed {end:N0} of {skip:N0} committed bars.");chunkStart=end;continue;}
                 started=Stopwatch.GetTimestamp();
-                foreach(var output in outputs){ct.ThrowIfCancellationRequested();batch.Add(stored is null?encoder.Encode(output):new(output.Price,stored.Bytes(output.Price.RawTime),overrideEncoder.Encode(output.OverrideStudies??throw new InvalidDataException("Missing override outputs."))));}
+                foreach(var output in outputs){ct.ThrowIfCancellationRequested();batch.Add(new(output.Price,encoder.Encode(output.Studies)));}
                 processing.Encoding(started);
                 int i=end-1;var price=prices[i];chunkStart=end;
-                int count=i+1;bool flush=(count-skip)%settings.StudyBatchSize==0||count==prices.Count||(overridesOnly&&count==tailStart);
-                if(supports&&i<prices.Count-1&&(count%settings.CheckpointEveryBars==0||flush||i==prices.Count-2||count==tailStart))
+                int count=i+1;bool flush=(count-skip)%settings.StudyBatchSize==0||count==prices.Count;
+                if(supports&&i<prices.Count-1&&(count%settings.CheckpointEveryBars==0||flush||i==prices.Count-2))
                 {
                     started=Stopwatch.GetTimestamp();var native=collection.CaptureCheckpoint();processing.Capture(started);
                     started=Stopwatch.GetTimestamp();var payload=StudyCheckpointPayload.Capture(native);processing.Serialization(started);
@@ -145,7 +139,6 @@ public sealed class StudyRegenerationService(MarketLiveSettings settings,ILogger
                     if(payload.Bytes>64L*1024*1024)throw new InvalidDataException("Checkpoint exceeds 64 MiB; reduce plugin state retention.");
                     // Keep every captured snapshot. A memory-triggered flush occurs at this known checkpoint boundary.
                     checkpoints.Add(new(payload,count,hashes[count]));checkpointBytes+=payload.Bytes;
-                    if(!overridesOnly&&count==tailStart)pendingTailState=payload;
                     if(checkpointBytes>=64L*1024*1024)flush=true;
                 }
                 if(!flush)continue;
@@ -161,48 +154,11 @@ public sealed class StudyRegenerationService(MarketLiveSettings settings,ILogger
                 }
                 var prefixHash=hashes[count];
                 var run=new CheckpointReplayResult(batch,checkpoints,prefix,definition,settings.CheckpointEveryBars,true,count<prices.Count?prices[count-1].RawTime:prices.Count>1?prices[^2].RawTime:null,"Regeneration batch",null);
-                await regeneration.PublishAsync(monitor,run,raw,from,to,prices.Count,prefixHash,reset,ct,beginRun,prefix>0?prices[prefix-1].RawTime:null,validatePrices,full,overridesOnly);reset=false;beginRun=false;ownsProgress=true;
-                if(pendingTailState is not null){await tailStore.SaveAsync(monitor,fullDefinition,tailStart,hashes[tailStart],pendingTailState,ct);pendingTailState=null;}
+                await regeneration.PublishAsync(monitor,run,raw,from,to,prices.Count,prefixHash,reset,ct,beginRun,prefix>0?prices[prefix-1].RawTime:null,validatePrices,full);reset=false;beginRun=false;ownsProgress=true;
                 logs.CreateLogger<StudyRegenerationService>().LogInformation("Study processing StudyCol {StudyColId}: {Processing}",id,processing.ToString());
                 try{ProcessingMeasured?.Invoke(processing);}catch{ /* Diagnostics cannot fail a committed batch. */ }
                 string timingText=lastWrite is null?"":$" DB {lastWrite.TotalMilliseconds:N0} ms; slowest: {lastWrite.Stages.MaxBy(p=>p.Value).Key} {lastWrite.Stages.Max(p=>p.Value):N0} ms.";
                 Report(count,prices.Count,count==prices.Count?"Finalizing":"Calculating",$"Committed {count:N0}/{prices.Count:N0} bars (batch {batch.Count:N0})."+timingText);batch.Clear();checkpoints.Clear();checkpointBytes=0;processing=new StudyProcessingTiming();
-            }
-            IReadOnlyList<EncodedStudyBar>? refreshedTail=null;
-            if(tailCollection is not null)
-            {
-                Report(tailStart,prices.Count,"Refreshing tail",$"Recalculating all studies for the final {prices.Count-tailStart} bars...");
-                if(tailStart>0)tailCollection.AdoptOverrideState(collection);
-                var tailCalculator=new StudyBatchCalculator(tailCollection,ct);
-                var tailBars=new List<EncodedStudyBar>();var tailCheckpoints=new List<LiveCheckpoint>();
-                var tailTiming=new StudyProcessingTiming();
-                for(int i=tailStart;i<prices.Count;i++)
-                {
-                    long t=Stopwatch.GetTimestamp();var output=tailCalculator.Calculate(prices,i,i+1).Single();tailTiming.Calculation(t);
-                    t=Stopwatch.GetTimestamp();tailBars.Add(encoder.Encode(output));tailTiming.Encoding(t);
-                    if(settings.CheckpointsEnabled&&tailCollection.SupportsCheckpoint&&i==prices.Count-2)
-                    {
-                        t=Stopwatch.GetTimestamp();var native=tailCollection.CaptureCheckpoint();tailTiming.Capture(t);
-                        t=Stopwatch.GetTimestamp();var payload=StudyCheckpointPayload.Capture(native);tailTiming.Serialization(t);
-                        if(payload.Bytes>64L*1024*1024)throw new InvalidDataException("Tail checkpoint exceeds 64 MiB.");
-                        tailCheckpoints.Add(new(payload,i+1,hashes[i+1]));
-                    }
-                }
-                long from=prices[tailStart].RawTime;
-                var tailRaw=source.Prices.Where(p=>p.RawTime>=from).ToList();
-                refreshedTail=tailBars;
-                var tailRun=new CheckpointReplayResult(tailBars,tailCheckpoints,tailStart,fullDefinition,settings.CheckpointEveryBars,true,prices.Count>1?prices[^2].RawTime:null,"Full final 10 bars",null);
-                await regeneration.PublishAsync(monitor,tailRun,tailRaw,from,long.MaxValue,prices.Count,hashes[prices.Count],reset,ct,beginRun,tailStart>0?prices[tailStart-1].RawTime:null,validatePrices:true);
-                ownsProgress=true;
-                logs.CreateLogger<StudyRegenerationService>().LogInformation("Study processing StudyCol {StudyColId} full tail: {Processing}",id,tailTiming.ToString());
-                Report(prices.Count,prices.Count,"Finalizing",$"Committed {prices.Count:N0}/{prices.Count:N0} bars; both study layers refreshed for the final {tailBars.Count} bars.");
-            }
-            if(stored is not null)
-            {
-                Report(prices.Count,prices.Count,"Validating",$"Validating the last 100 study bars, including the refreshed tail...");
-                var currentTail=await stored.FingerprintAsync(storedPrices,ct,tailOnly:true);
-                if(!stored.InitialTailFingerprint!.AsSpan().SequenceEqual(currentTail))throw new InvalidDataException("Base studies changed in the final 100 study bars during override regeneration. Restart to reconcile.");
-                await stored.ValidateRefreshedAsync(refreshedTail!,ct);
             }
             if(validation==StudyPriceValidation.Full)
             {

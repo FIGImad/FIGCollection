@@ -14,6 +14,7 @@ internal sealed class ConfigurationForm : Form
     private readonly TextBox connection=new(){Dock=DockStyle.Fill,Multiline=true,Height=80,UseSystemPasswordChar=false};
     private readonly NumericUpDown historyMinutes=new(){Minimum=1,Maximum=43200,Width=120,ThousandsSeparator=true};
     private readonly NumericUpDown backupPollSeconds=new(){Name="BackupPollSeconds",Minimum=1,Maximum=86400,Width=120,ThousandsSeparator=true};
+    private readonly NumericUpDown priceReconciliationSeconds=new(){Name="PriceReconciliationSeconds",Minimum=1,Maximum=86400,Width=120,ThousandsSeparator=true};
     private readonly NumericUpDown studySqlTimeout=new(){Name="StudySqlTimeoutSeconds",Minimum=1,Maximum=86400,Width=120,ThousandsSeparator=true};
     private readonly NumericUpDown checkpointEveryBars=new(){Name="CheckpointEveryBars",Minimum=1,Maximum=int.MaxValue,Width=120,ThousandsSeparator=true};
     private readonly NumericUpDown studyBatchSize=new(){Name="StudyBatchSize",Minimum=1,Maximum=100000,Width=120,ThousandsSeparator=true};
@@ -45,6 +46,8 @@ internal sealed class ConfigurationForm : Form
     private readonly ToolStripButton deleteDataSet=new(){Text="Delete",ToolTipText="Delete Selected DataSet",DisplayStyle=ToolStripItemDisplayStyle.Image,Enabled=false};
     private readonly ToolStripButton editContract=new(){Text="Edit contract / expiry",ToolTipText="Edit selected ticker contract/expiry",DisplayStyle=ToolStripItemDisplayStyle.Image,Enabled=false};
     private readonly ToolStripButton syncDataSet=new(){Text="Price sync",ToolTipText="Enable/disable price sync for selected dataset",DisplayStyle=ToolStripItemDisplayStyle.Image,CheckOnClick=false,Enabled=false};
+    private readonly ToolStripButton reportDataSet=new(){Text="Dataset Report",ToolTipText="Dataset Report",DisplayStyle=ToolStripItemDisplayStyle.Image,Enabled=false};
+    private readonly ToolStripButton importDataSet=new(){Text="Import e-Signal Prices",ToolTipText="Import e-Signal Prices",DisplayStyle=ToolStripItemDisplayStyle.Image,Enabled=false};
     private readonly TableLayoutPanel tickerSearchPanel=CreateLayout();
     private RowStyle? searchPanelRow;
     private readonly CancellationTokenSource lifetime=new();
@@ -81,11 +84,19 @@ internal sealed class ConfigurationForm : Form
         connection.Text=settings.ConnectionString;
         historyMinutes.Value=Math.Clamp(settings.PriceHistoryMinutes,1,43200);
         backupPollSeconds.Value=Math.Clamp(settings.PollSeconds,1,86400);
+        priceReconciliationSeconds.Value=Math.Clamp(settings.PriceReconciliationSeconds,1,86400);
         studySqlTimeout.Value=Math.Clamp(settings.StudySqlTimeoutSeconds,1,86400);studyBatchSize.Value=Math.Clamp(settings.StudyBatchSize,1,100000);
         checkpointEveryBars.Value=Math.Max(1,settings.CheckpointEveryBars);
         type.Items.AddRange(["FUT","STK"]);type.SelectedIndex=0;
-        var database=Page("Database");
-        database.ImageKey="database";
+        var general=Page("General");
+        tabImages.Images.Add("general",branding.Image("tools.png"));tabImages.Images.Add("priceSync",branding.Image("stock-sync.png"));tabImages.Images.Add("regeneration",branding.Image("regenerate.png"));general.ImageKey="general";
+        var generalTabs=new TabControl{Dock=DockStyle.Fill,ImageList=tabImages,Name="GeneralPages"};general.Controls.Add(generalTabs);
+        var database=new TabPage("Database Configuration"){Padding=new(8)};
+        var priceSyncTab=new TabPage("Price-Sync Configurations"){Padding=new(8)};
+        var regenerationTab=new TabPage("Regeneration Configurations"){Padding=new(8)};
+        generalTabs.TabPages.AddRange([database,priceSyncTab,regenerationTab]);database.ImageKey="database";priceSyncTab.ImageKey="priceSync";regenerationTab.ImageKey="regeneration";
+        var priceSyncLayout=CreateLayout();priceSyncTab.Controls.Add(priceSyncLayout);
+        var regenerationLayout=CreateLayout();regenerationTab.Controls.Add(regenerationLayout);
         var dbLayout=CreateLayout();database.Controls.Add(dbLayout);
         Add(dbLayout,new Label { Text="FIGMarketLive SQL Server connection string",AutoSize=true });Add(dbLayout,connection);
         Add(dbLayout,new Label { Text="Use Database / Initial Catalog to name the database. Connection strings are saved locally; prefer integrated authentication.",AutoSize=true });
@@ -94,18 +105,20 @@ internal sealed class ConfigurationForm : Form
         databaseTestRow.Controls.Add(Button("Configure SQL notifications…",()=>RunAsync(ConfigureNotificationsAsync)));
         databaseTestRow.Controls.Add(databaseResult);
         Add(dbLayout,databaseTestRow);Add(dbLayout,databaseStatus,true);
-        var performance=new GroupBox{Text="Performance",AutoSize=true,AutoSizeMode=AutoSizeMode.GrowAndShrink,Dock=DockStyle.Fill,Padding=new(8,20,8,8)};
-        var performanceLayout=new TableLayoutPanel{AutoSize=true,AutoSizeMode=AutoSizeMode.GrowAndShrink,Dock=DockStyle.Top,ColumnCount=1};performance.Controls.Add(performanceLayout);
         var historyRow=new FlowLayoutPanel{AutoSize=true,Dock=DockStyle.Fill};
-        historyRow.Controls.Add(new Label{Text="Maximum price catch-up (minutes; 7,200 = 5 days)",AutoSize=true,Margin=new(3,6,3,3)});historyRow.Controls.Add(historyMinutes);Add(performanceLayout,historyRow);
+        historyRow.Controls.Add(new Label{Text="Maximum price catch-up (minutes; 7,200 = 5 days)",AutoSize=true,Margin=new(3,6,3,3)});historyRow.Controls.Add(historyMinutes);Add(priceSyncLayout,historyRow);
         var backupRow=new FlowLayoutPanel{AutoSize=true,Dock=DockStyle.Fill};
-        backupRow.Controls.Add(new Label{Text="Backup study reconciliation poll (seconds; events trigger normal updates)",AutoSize=true,Margin=new(3,6,3,3)});backupRow.Controls.Add(backupPollSeconds);Add(performanceLayout,backupRow);
+        backupRow.Controls.Add(new Label{Text="Backup study reconciliation poll (seconds; events trigger normal updates)",AutoSize=true,Margin=new(3,6,3,3)});backupRow.Controls.Add(backupPollSeconds);Add(regenerationLayout,backupRow);
+        var priceReconciliationRow=new FlowLayoutPanel{AutoSize=true,Dock=DockStyle.Fill};
+        priceReconciliationRow.Controls.Add(new Label{Text="Streaming price reconciliation (seconds; 300 = 5 minutes)",AutoSize=true,Margin=new(3,6,3,3)});priceReconciliationRow.Controls.Add(priceReconciliationSeconds);Add(priceSyncLayout,priceReconciliationRow);
         var studyLimits=new FlowLayoutPanel{AutoSize=true,Dock=DockStyle.Fill};
-        studyLimits.Controls.Add(new Label{Text="Study SQL timeout (seconds)",AutoSize=true,Margin=new(3,6,3,3)});studyLimits.Controls.Add(studySqlTimeout);
-        studyLimits.Controls.Add(new Label{Text="Study batch size (records)",AutoSize=true,Margin=new(12,6,3,3)});studyLimits.Controls.Add(studyBatchSize);Add(performanceLayout,studyLimits);
+        studyLimits.Controls.Add(new Label{Text="SQL Query Timeout (seconds)",AutoSize=true,Margin=new(3,6,3,3)});studyLimits.Controls.Add(studySqlTimeout);
+        Add(dbLayout,studyLimits);
+        var batchRow=new FlowLayoutPanel{AutoSize=true,Dock=DockStyle.Fill};
+        batchRow.Controls.Add(new Label{Text="Study batch size (records)",AutoSize=true,Margin=new(3,6,3,3)});batchRow.Controls.Add(studyBatchSize);Add(regenerationLayout,batchRow);
         var checkpointRow=new FlowLayoutPanel{AutoSize=true,Dock=DockStyle.Fill};
-        checkpointRow.Controls.Add(new Label{Text="Checkpoint interval (bars; batch boundaries also save recovery state)",AutoSize=true,Margin=new(3,6,3,3)});checkpointRow.Controls.Add(checkpointEveryBars);Add(performanceLayout,checkpointRow);
-        Add(dbLayout,performance);
+        checkpointRow.Controls.Add(new Label{Text="Checkpoint interval (bars; batch boundaries also save recovery state)",AutoSize=true,Margin=new(3,6,3,3)});checkpointRow.Controls.Add(checkpointEveryBars);Add(regenerationLayout,checkpointRow);
+
         var broker=Page("Market Data Adapter");var brokerLayout=CreateLayout();broker.Controls.Add(brokerLayout);
         broker.ImageKey="adapter";
         provider.BindingContext=new BindingContext();
@@ -127,6 +140,9 @@ internal sealed class ConfigurationForm : Form
         deleteDataSet.Image=branding.Image("trash.png");deleteDataSet.Click+=async(_,_)=>await RunAsync(DeleteDataSetAsync);dataSetToolbar.Items.Add(deleteDataSet);
         editContract.Image=branding.Image("change_expiry.png");editContract.Click+=async(_,_)=>await RunAsync(EditTickerContractAsync);dataSetToolbar.Items.Add(editContract);
         syncDataSet.Image=branding.Image("tick.png");syncDataSet.Click+=async(_,_)=>await RunAsync(TogglePriceSyncAsync);dataSetToolbar.Items.Add(syncDataSet);
+        dataSetToolbar.Items.Add(new ToolStripSeparator());
+        reportDataSet.Image=branding.Image("exclamation.png");reportDataSet.Click+=(_,_)=>OpenDataSetTool(true);dataSetToolbar.Items.Add(reportDataSet);
+        importDataSet.Image=branding.Image("import.png");importDataSet.Click+=(_,_)=>OpenDataSetTool(false);dataSetToolbar.Items.Add(importDataSet);
         dataSetToolbar.Items.Add(new ToolStripSeparator());dataSetToolbar.Items.Add(DatasetAction("Reload","Reload DataSets","reload.png",async ct=>
         {await EnsureDatabaseAsync(ct);await RefreshDataSetsAsync(ct);selectionStatus.Text=$"Reloaded {loadedDataSets?.Count??0} configured price dataset(s) from SQL.";}));
         BrandingAssets.StyleToolbar(dataSetToolbar);
@@ -159,6 +175,13 @@ internal sealed class ConfigurationForm : Form
         var typeTab=new TabPage("Collection Types"){Padding=new(8)};
         studyPages.TabPages.AddRange([collectionsTab,typeTab]);collectionsTab.ImageKey="studies";typeTab.ImageKey="collectionTypes";
         var studyEditor=new StudyConfigurationPanel(false,()=>connection.Text,RunAsync,confirmStudyDiscard,()=>MarketLivePlugins.Discover(ResolvePluginRoot()));collectionsTab.Controls.Add(studyEditor);
+        studyEditor.RegenerateRequested=selected=>
+        {
+            if(MessageBox.Show(this,"Regenerating this collection will stop the live monitor (price sync and live studies) if it is running. You must start it manually after regeneration finishes.\n\nOpen the regeneration dialog?","Regenerate Study Collection",MessageBoxButtons.OKCancel,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.OK)return;
+            var snapshot=SettingsFile.Load(path);snapshot.ConnectionString=connection.Text.Trim();snapshot.PluginPath=ResolvePluginRoot();
+            snapshot.StudyBatchSize=(int)studyBatchSize.Value;snapshot.StudySqlTimeoutSeconds=(int)studySqlTimeout.Value;snapshot.CheckpointEveryBars=(int)checkpointEveryBars.Value;
+            var dialog=new StudyRegenerationForm(snapshot,selected,BeforeDataSetChangeAsync);dialog.Show();
+        };
         pluginEditor=new PluginCollectionsPanel(settings.PluginPath,ResolvePluginRoot,()=>connection.Text,_=>TrySaveConfiguration(),RunAsync);typeTab.Controls.Add(pluginEditor);
         async Task ReloadStudyPageAsync()
         {
@@ -272,6 +295,12 @@ internal sealed class ConfigurationForm : Form
     {var b=new Button{Text=text,AutoSize=true};b.Click+=async(_,_)=>await action();return b;}
     private Button TickerAction(string text,Func<Task> action)
     {var b=Button(text,action);tickerActions.Add(b);return b;}
+    private void OpenDataSetTool(bool reportOnly)
+    {
+        if(SelectedDataSet() is not {} selected)return;
+        using var dialog=new ToolsForm(connection.Text.Trim(),beforeImport:BeforeDataSetChangeAsync,selectedDataSet:selected,reportOnly:reportOnly);
+        dialog.ShowDialog(this);
+    }
     private ConfiguredDataSet? SelectedDataSet()=>selections.CurrentRow?.Selected==true?selections.CurrentRow.DataBoundItem as ConfiguredDataSet:null;
     private static bool CanEditExpiry(ConfiguredDataSet row)=>row.SecurityType.Equals("FUT",StringComparison.OrdinalIgnoreCase)&&!row.Exchange.Equals("NYSE",StringComparison.OrdinalIgnoreCase)&&!row.Exchange.Equals("NASDAQ",StringComparison.OrdinalIgnoreCase);
     private void UpdateReadiness()
@@ -279,6 +308,7 @@ internal sealed class ConfigurationForm : Form
         foreach(var button in tickerActions)button.Enabled=!busy;
         var selected=SelectedDataSet();dataSetToolbar.Enabled=!busy;
         deleteDataSet.Enabled=!busy&&selected is not null;editContract.Enabled=!busy&&selected is not null&&CanEditExpiry(selected);
+        reportDataSet.Enabled=importDataSet.Enabled=!busy&&selected is not null;
         syncDataSet.Enabled=!busy&&selected is not null;syncDataSet.Checked=selected?.Monitor==true;
     }
     private MarketDataAdapterSettings AdapterSettings()=>new(){ProviderId=(provider.SelectedItem as AdapterDescriptor)?.Id??"",
@@ -405,7 +435,7 @@ internal sealed class ConfigurationForm : Form
                 if(checkedDatabase!=connection.Text)throw new InvalidDataException(databaseStatus.Text);
             }
             catch(OperationCanceledException){throw;}
-            catch(Exception ex){throw new InvalidDataException("Database is not ready. Open the Database tab and use Test database and schema. "+ex.Message,ex);}
+            catch(Exception ex){throw new InvalidDataException("Database is not ready. Open General → Database Configuration and use Test database and schema. "+ex.Message,ex);}
         }
     }
 
@@ -498,7 +528,7 @@ internal sealed class ConfigurationForm : Form
         await RefreshDataSetsAsync(ct);selectionStatus.Text=$"DataSet {selected.DataSetId}, its price/study/checkpoint rows and StudyCols were removed."+(preview.RemoveTicker?$" Ticker {selected.TickerId} and its provider mappings were also removed.":"");
     }
 
-    private string DatabaseSignature()=>JsonSerializer.Serialize(new{Connection=connection.Text.Trim(),History=(int)historyMinutes.Value,BackupPoll=(int)backupPollSeconds.Value,StudyTimeout=(int)studySqlTimeout.Value,StudyBatch=(int)studyBatchSize.Value,CheckpointEvery=(int)checkpointEveryBars.Value});
+    private string DatabaseSignature()=>JsonSerializer.Serialize(new{Connection=connection.Text.Trim(),History=(int)historyMinutes.Value,BackupPoll=(int)backupPollSeconds.Value,PriceReconciliation=(int)priceReconciliationSeconds.Value,StudyTimeout=(int)studySqlTimeout.Value,StudyBatch=(int)studyBatchSize.Value,CheckpointEvery=(int)checkpointEveryBars.Value});
     private string ResolvePluginRoot()=>Path.GetFullPath(settings.PluginPath,Path.GetDirectoryName(Path.GetFullPath(path))!);
 
     private bool ConfirmSaveLocal(string reason)
@@ -524,14 +554,15 @@ internal sealed class ConfigurationForm : Form
             string pluginPath=pluginEditor?.DraftPath()??settings.PluginPath;
             if(string.IsNullOrWhiteSpace(pluginPath))throw new InvalidDataException("Specify the plugin folder in Collection Types.");
             _=Path.GetFullPath(pluginPath,Path.GetDirectoryName(Path.GetFullPath(path))!);
-            var original=(settings.ConnectionString,settings.Adapter,settings.Broker,settings.PriceHistoryMinutes,settings.PollSeconds,settings.PluginPath,settings.StudySqlTimeoutSeconds,settings.StudyBatchSize,settings.CheckpointEveryBars);
+            var original=(settings.ConnectionString,settings.Adapter,settings.Broker,settings.PriceHistoryMinutes,settings.PollSeconds,settings.PriceReconciliationSeconds,settings.PluginPath,settings.StudySqlTimeoutSeconds,settings.StudyBatchSize,settings.CheckpointEveryBars);
             settings.Adapter=draft;
             settings.ConnectionString=connection.Text.Trim();settings.Broker=null;settings.PriceHistoryMinutes=(int)historyMinutes.Value;
             settings.PollSeconds=(int)backupPollSeconds.Value;
+            settings.PriceReconciliationSeconds=(int)priceReconciliationSeconds.Value;
             settings.PluginPath=pluginPath;
             settings.StudySqlTimeoutSeconds=(int)studySqlTimeout.Value;settings.StudyBatchSize=(int)studyBatchSize.Value;settings.CheckpointEveryBars=(int)checkpointEveryBars.Value;
             try{SettingsFile.Save(path,settings);}
-            catch{(settings.ConnectionString,settings.Adapter,settings.Broker,settings.PriceHistoryMinutes,settings.PollSeconds,settings.PluginPath,settings.StudySqlTimeoutSeconds,settings.StudyBatchSize,settings.CheckpointEveryBars)=original;throw;}
+            catch{(settings.ConnectionString,settings.Adapter,settings.Broker,settings.PriceHistoryMinutes,settings.PollSeconds,settings.PriceReconciliationSeconds,settings.PluginPath,settings.StudySqlTimeoutSeconds,settings.StudyBatchSize,settings.CheckpointEveryBars)=original;throw;}
             savedDatabase=DatabaseSignature();savedAdapter=BrokerSignature();savedPluginPath=settings.PluginPath.Trim();ConfigurationSaved=true;return true;
         }
         catch(Exception ex){MessageBox.Show(this,ex.Message,"Cannot save configuration");return false;}

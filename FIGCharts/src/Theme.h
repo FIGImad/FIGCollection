@@ -10,6 +10,51 @@ LRESULT themedControl(WPARAM wp) {
     auto dc = reinterpret_cast<HDC>(wp); SetTextColor(dc, appTextColor()); SetBkColor(dc, appBackgroundColor());
     return reinterpret_cast<LRESULT>(appBackground());
 }
+struct EditPadding {int top=0,bottom=0;};
+void paintPaddedEditFrame(HWND hwnd,HDC target=nullptr){
+ RECT outer{},client{};GetWindowRect(hwnd,&outer);GetClientRect(hwnd,&client);POINT origin{};ClientToScreen(hwnd,&origin);OffsetRect(&client,origin.x-outer.left,origin.y-outer.top);
+ RECT frame{0,0,outer.right-outer.left,outer.bottom-outer.top};auto dc=target?target:GetWindowDC(hwnd);int saved=SaveDC(dc);
+ // Native Edit painting assumes its original client height. Repaint the entire
+ // non-client area and draw the frame at the true outer bounds after padding.
+ ExcludeClipRect(dc,client.left,client.top,client.right,client.bottom);FillRect(dc,&frame,appBackground());
+ if(!GetPropW(hwnd,L"FIGCharts.BorderlessEdit")){
+  auto border=CreateSolidBrush(preferences.dark?RGB(92,104,120):RGB(128,138,150));FrameRect(dc,&frame,border);DeleteObject(border);
+ }
+ RestoreDC(dc,saved);if(!target)ReleaseDC(hwnd,dc);
+}
+LRESULT CALLBACK paddedEditProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR ref){
+ auto state=reinterpret_cast<EditPadding*>(ref);
+ if(msg==WM_NCDESTROY){RemoveWindowSubclass(hwnd,paddedEditProc,id);auto result=DefSubclassProc(hwnd,msg,wp,lp);delete state;return result;}
+ if(msg==WM_NCCALCSIZE){
+  auto rect=wp?&reinterpret_cast<NCCALCSIZE_PARAMS*>(lp)->rgrc[0]:reinterpret_cast<RECT*>(lp);RECT outer=*rect;auto result=DefSubclassProc(hwnd,msg,wp,lp);
+  if(!GetPropW(hwnd,L"FIGCharts.BorderlessEdit")){if(rect->left==outer.left)++rect->left;if(rect->right==outer.right)--rect->right;if(rect->top==outer.top)++rect->top;if(rect->bottom==outer.bottom)--rect->bottom;}
+  auto dc=GetDC(hwnd);auto old=SelectObject(dc,reinterpret_cast<HFONT>(SendMessage(hwnd,WM_GETFONT,0,0)));TEXTMETRICW metrics{};GetTextMetricsW(dc,&metrics);SelectObject(dc,old);ReleaseDC(hwnd,dc);
+  int spare=std::max(0L,rect->bottom-rect->top-metrics.tmHeight);state->top=spare/2;state->bottom=spare-state->top;rect->top+=state->top;rect->bottom-=state->bottom;return result;
+ }
+ int printState=msg==WM_PRINT?SaveDC(reinterpret_cast<HDC>(wp)):0;
+ auto result=DefSubclassProc(hwnd,msg,wp,lp);
+ if(printState)RestoreDC(reinterpret_cast<HDC>(wp),printState);
+ if(msg==WM_NCHITTEST){
+  RECT client{};GetClientRect(hwnd,&client);POINT origin{};ClientToScreen(hwnd,&origin);OffsetRect(&client,origin.x,origin.y);client.top-=state->top;client.bottom+=state->bottom;POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};if(PtInRect(&client,point))return HTCLIENT;
+ }
+ if(msg==WM_NCPAINT||msg==WM_NCACTIVATE||msg==WM_PAINT)paintPaddedEditFrame(hwnd);
+ if(msg==WM_PRINT&&(lp&PRF_NONCLIENT))paintPaddedEditFrame(hwnd,reinterpret_cast<HDC>(wp));
+
+ if(msg==WM_SETFONT||msg==WM_THEMECHANGED)SetWindowPos(hwnd,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+ return result;
+}
+void padSingleLineEdit(HWND hwnd){
+ if(GetWindowLongPtr(hwnd,GWL_STYLE)&ES_MULTILINE)return;
+ // Editable comboboxes manage their own edit-child layout.
+ wchar_t parentClass[32]{};GetClassNameW(GetParent(hwnd),parentClass,32);if(_wcsicmp(parentClass,L"ComboBox")==0)return;
+ DWORD_PTR state=0;if(!GetWindowSubclass(hwnd,paddedEditProc,12,&state)){
+  auto padding=new EditPadding;if(!SetWindowSubclass(hwnd,paddedEditProc,12,reinterpret_cast<DWORD_PTR>(padding))){delete padding;return;}
+ }
+ auto margins=SendMessage(hwnd,EM_GETMARGINS,0,0);auto dc=GetDC(hwnd);int inset=MulDiv(6,GetDeviceCaps(dc,LOGPIXELSX),96);ReleaseDC(hwnd,dc);
+ SendMessage(hwnd,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,MAKELPARAM(std::max(int(LOWORD(margins)),inset),std::max(int(HIWORD(margins)),inset)));
+ SetWindowPos(hwnd,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+ RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_FRAME|RDW_ERASE);
+}
 void applyTheme();
 void saveAppPreferences();
 

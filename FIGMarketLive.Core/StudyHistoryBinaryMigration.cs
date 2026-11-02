@@ -39,7 +39,7 @@ public static class StudyHistoryBinaryMigration
     public static async Task<bool> RequiredAsync(string connectionString,CancellationToken ct)
     {
         await using var c=new SqlConnection(connectionString);await c.OpenAsync(ct);
-        await using var cmd=new SqlCommand("SELECT CASE WHEN OBJECT_ID('dbo.BarStudy','U') IS NOT NULL OR EXISTS(SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID('dbo.StudyHistory') AND name='Studies' AND system_type_id<>165) THEN 1 ELSE 0 END",c);
+        await using var cmd=new SqlCommand("SELECT CASE WHEN OBJECT_ID('dbo.BarStudy','U') IS NOT NULL OR COL_LENGTH('dbo.StudyHistory','StudiesOverride') IS NOT NULL OR COL_LENGTH('dbo.StudyHistory','StudiesBaseDefinitionHash') IS NOT NULL OR OBJECT_ID('dbo.StudyTailCheckpoint','U') IS NOT NULL OR EXISTS(SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID('dbo.StudyHistory') AND name='Studies' AND system_type_id<>165) THEN 1 ELSE 0 END",c);
         return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct))==1;
     }
     public static async Task MigrateAsync(string connectionString,CancellationToken ct)
