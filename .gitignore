@@ -106,7 +106,9 @@ _NCrunch_*
 .*crunch*.local.xml
 nCrunchTemp_*
 .test-temp/
+artifacts/
 tests/
+scripts/
 
 # MightyMoose
 AutoTest.Net/
