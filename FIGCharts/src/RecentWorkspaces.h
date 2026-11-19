@@ -8,6 +8,7 @@ namespace figcharts {
 inline std::vector<std::filesystem::path> recentWorkspaces;
 inline constexpr wchar_t RecentWorkspaceKey[]=L"Software\\FIGCharts";
 inline void promoteRecentWorkspace(std::vector<std::filesystem::path>& paths,const std::filesystem::path& path){
+ if(path.empty())return; // Unsaved workspaces have no recent-file entry.
  auto full=std::filesystem::absolute(path).lexically_normal();
  std::erase_if(paths,[&](const auto& old){return _wcsicmp(old.c_str(),full.c_str())==0;});paths.insert(paths.begin(),full);if(paths.size()>10)paths.resize(10);
 }
@@ -24,3 +25,4 @@ inline bool writeRecentWorkspaces(){
  auto result=RegSetValueExW(key,L"RecentWorkspaces",0,REG_MULTI_SZ,reinterpret_cast<const BYTE*>(buffer.data()),static_cast<DWORD>(buffer.size()*sizeof(wchar_t)));RegCloseKey(key);return result==ERROR_SUCCESS;
 }
 }
+

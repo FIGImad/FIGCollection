@@ -9,6 +9,7 @@ public sealed class Options
     public string CacheDirectory = "", CacheMode = "off", Start = "2010-01-01", End = "", TrainEnd = "2023-01-01", ValidationEnd = "2025-01-01";
     public int Dataset, Interval = 5, Jobs = 2, MaxBars, Quantity = 15, Period = 14, Smoothing = 14;
     public string PricesCsv = "";
+    public int FigDataVersion = 3;
     public string Source = "close";
     public double Capital = 9255000, QuantityPct = 1, Multiplier = 20, Commission = 1.6, Slippage;
     public bool ForceClose, CollectionSpecified, FixedOutputDirectory;
@@ -27,6 +28,7 @@ public sealed class Options
                 case "--collection-dll": o.Plugin = v; break;
                 case "--collection": o.Collection = v; o.CollectionSpecified = true; break;
                 case "--signal": o.Signal = v; break;
+                case "--figdata-version": o.FigDataVersion = Int(); break;
                 case "--connection-string": o.ConnectionString = v; break;
                 case "--parameters-dir": o.ParametersDirectory = v; break;
                 case "--output-dir": o.OutputDirectory = v; break;
@@ -61,6 +63,7 @@ public sealed class Options
     }
     public void Validate(bool batch, bool requireData = true)
     {
+        if (FigDataVersion is not (2 or 3)) throw new ArgumentException("--figdata-version must be 2 or 3");
         if (requireData && string.IsNullOrWhiteSpace(PricesCsv) && Dataset <= 0) throw new ArgumentException("--dataset must be a positive ID for database input; use --prices-csv FILE for CSV input.");
         if (requireData && string.IsNullOrWhiteSpace(PricesCsv) && string.IsNullOrWhiteSpace(ConnectionString)) throw new ArgumentException("--connection-string is required for database input.");
         if (Interval < 1 || Interval > int.MaxValue / 60 || MaxBars < 0 || Jobs < 1 || Jobs > 64 || Quantity < 0) throw new ArgumentException("Invalid interval/maximum/quantity/jobs");

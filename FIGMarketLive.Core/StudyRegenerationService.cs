@@ -58,14 +58,14 @@ public sealed class StudyRegenerationService(MarketLiveSettings settings,ILogger
             progress.Report(new(type,0,0,0,failed.Contains(type)?"Failed":"Completed",totals[type]==0?"No enabled StudyCol rows configured.":failed.Contains(type)?string.Join(Environment.NewLine,failures[type]):$"Regenerated {totals[type]} StudyCol(s).",totals[type],totals[type]));
     }
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Connection,int Id),byte> running=new();
-    public async Task RegenerateMonitorAsync(CollectionMonitor monitor,StudyPluginRegistration registration,Action<RegenerationProgress> progress,CancellationToken ct,PriceSnapshot? supplied=null,bool resumeExisting=false,StudyPriceValidation validation=StudyPriceValidation.Full,bool full=false)
+    public async Task RegenerateMonitorAsync(CollectionMonitor monitor,StudyPluginRegistration registration,Action<RegenerationProgress> progress,CancellationToken ct,PriceSnapshot? supplied=null,bool resumeExisting=false,StudyPriceValidation validation=StudyPriceValidation.Full,bool full=false,Action<StudyColBase,byte[]>? completed=null)
     {
         var key=(new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(settings.StudyConnectionString()).ConnectionString,monitor.StudyCol.Id);
         if(!running.TryAdd(key,0))throw new InvalidOperationException($"StudyCol {monitor.StudyCol.Id} is already being regenerated. Wait for that run to finish.");
-        try{await RegenerateMonitorCoreAsync(monitor,registration,progress,ct,supplied,resumeExisting,validation,full);}
+        try{await RegenerateMonitorCoreAsync(monitor,registration,progress,ct,supplied,resumeExisting,validation,full,completed);}
         finally{running.TryRemove(key,out _);}
     }
-    private async Task RegenerateMonitorCoreAsync(CollectionMonitor monitor,StudyPluginRegistration registration,Action<RegenerationProgress> progress,CancellationToken ct,PriceSnapshot? supplied,bool resumeExisting,StudyPriceValidation validation,bool full)
+    private async Task RegenerateMonitorCoreAsync(CollectionMonitor monitor,StudyPluginRegistration registration,Action<RegenerationProgress> progress,CancellationToken ct,PriceSnapshot? supplied,bool resumeExisting,StudyPriceValidation validation,bool full,Action<StudyColBase,byte[]>? completed)
     {
         if(validation is not (StudyPriceValidation.Full or StudyPriceValidation.RegenerationTail))throw new ArgumentOutOfRangeException(nameof(validation));
         string cs=settings.StudyConnectionString();var store=new StudyHistoryStore(cs);var history=new MarketLiveCheckpointStore(cs);var regeneration=new StudyRegenerationStore(cs);await regeneration.EnsureSchemaAsync(ct);
@@ -124,6 +124,7 @@ public sealed class StudyRegenerationService(MarketLiveSettings settings,ILogger
             {
                 int end=StudyBatchCalculator.NextEnd(chunkStart,prices.Count,skip,settings.StudyBatchSize,settings.CheckpointEveryBars,supports);
                 long started=Stopwatch.GetTimestamp();var outputs=calculator.Calculate(prices,chunkStart,end);processing.Calculation(started,end-chunkStart);
+                if(end==prices.Count && completed is not null)completed(collection,encoder.Encode(outputs[^1].Studies));
                 if(end<=skip)
                 {if(end==skip||end%settings.StudyBatchSize==0)Report(skip,prices.Count,"Rebuilding state",$"Replayed {end:N0} of {skip:N0} committed bars.");chunkStart=end;continue;}
                 started=Stopwatch.GetTimestamp();

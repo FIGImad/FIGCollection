@@ -72,11 +72,13 @@ Registration is atomic and rejects duplicate type names. Registered factories an
 
 ## Build and deployment contract
 
-This is a versioned **native C++ interface** with an unmangled discovery export, not a portable C interface. Build the executable, core, and plugins with the same MSVC compiler version, architecture, C++20 settings, default structure packing, and shared runtime (`/MD` for Release, `/MDd` for Debug). The loader checks API version, descriptor size, compiler version, and iterator-debug level before calling registration. Do not mix Debug and Release DLLs. The shared property file enforces the runtime settings for these projects.
+Build the executable, core, and plugins with the same MSVC compiler version, architecture, C++20 settings, and default structure packing. Release uses the static Visual C++ runtime (`/MT`). Debug uses the shared debug runtime (`/MDd`). The loader verifies the interface version, descriptor size, compiler version, and iterator-debug level.
 
-When changing `study.hpp`, `database/models.hpp`, or the plugin interface incompatibly, increment `collection_plugin_api_version` and rebuild the host and all plugins. Algorithm-only changes to a collection can be deployed by rebuilding/replacing that DLL while the host is stopped. DLLs execute native code and must come from a trusted build.
+The shared native project properties compile `static_collection_adapter.cpp` into each Release collection DLL. The adapter exports `FIGGetStaticCollectionPlugin`. Each DLL creates and destroys its own registry, instances, and output containers and translates exceptions into error records. The host borrows read-only rows for streaming and copies rows for callers that request ownership. Bump the static adapter version whenever its binary contract or the shared model layout changes. Rebuild older native DLLs with the adapter before deploying them with the static-runtime host.
 
-Deploy `FIGSignalCpp.exe` and the selected collection DLL(s), plus the matching Microsoft Visual C++ runtime. `.lib` files are build inputs and are not needed at runtime. An explicitly selected collection works without the default ADX DLL present. Dependencies of the selected DLL are resolved from its own directory and Windows system directories.
+For native backtests, deploy the Release `FigSignalBacktestCpp.exe` and the selected native collection DLL. Specify the plugin with `--collection-dll`. The shared-property projects statically link the Visual C++ runtime into each Release binary. A third-party plugin can have its own external dependencies. For database input, the configured database driver is also required.
+
+For C# plugins, deploy the managed files from the Release output beside the executable, including `nethost.dll`, `FigBacktest.Engine.dll`, its runtime configuration, dependency manifest, and published dependencies. Install the x64 .NET and ASP.NET Core runtimes specified in the runtime configuration. The backtester invokes .NET hosting only on the managed collection path.
 
 ## Verify
 

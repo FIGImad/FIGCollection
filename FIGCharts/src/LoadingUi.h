@@ -24,7 +24,7 @@ struct LoadingIndicator {
         auto progress=CreateWindowW(PROGRESS_CLASSW,L"",WS_CHILD|WS_VISIBLE|PBS_MARQUEE,18,67,420,18,dialog,nullptr,wc.hInstance,nullptr);
         if(preferences.dark){SetWindowTheme(progress,L"",L"");SendMessage(progress,PBM_SETBKCOLOR,0,RGB(35,45,58));SendMessage(progress,PBM_SETBARCOLOR,0,RGB(88,158,216));}
         SendMessage(progress,PBM_SETMARQUEE,TRUE,30);themeTitleBar(dialog);
-        if(!testing){ShowWindow(dialog,SW_SHOWNORMAL);UpdateWindow(dialog);}
+        if(!testing && !startupLoading){ShowWindow(dialog,SW_SHOWNORMAL);UpdateWindow(dialog);}
     }
     void status(const std::wstring& text){SetWindowTextW(label,text.c_str());if(!testing)UpdateWindow(dialog);}
     ~LoadingIndicator(){
@@ -45,3 +45,4 @@ template<class Work> auto loadingTask(Work work){
     if(quit)PostQuitMessage(quitCode);
     return task.get(); // Exceptions are reported by the existing UI error handler.
 }
+

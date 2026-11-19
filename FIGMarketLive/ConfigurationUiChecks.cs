@@ -9,6 +9,15 @@ internal static class ConfigurationUiChecks
     public static void Run(string root)
     {
         Directory.CreateDirectory(root);
+        var legacySettings=System.Text.Json.JsonSerializer.Deserialize<MarketLiveSettings>("{\"ConnectionString\":\"Server=localhost;Database=test;Integrated Security=true\"}")!;
+        if(legacySettings.TickThrottleMilliseconds!=1000)throw new Exception("Existing settings must retain the one-second tick throttle default.");
+        foreach(int value in new[]{1,250,1000,60000}){legacySettings.TickThrottleMilliseconds=value;legacySettings.Validate();}
+        foreach(int value in new[]{0,-1,60001})
+        {
+            legacySettings.TickThrottleMilliseconds=value;bool rejected=false;
+            try{legacySettings.Validate();}catch(InvalidDataException){rejected=true;}
+            if(!rejected)throw new Exception("Invalid tick throttles must be rejected.");
+        }
         using(var branding=new BrandingAssets())
         {
             if(BrandingAssets.SelectState(true,false,false)!=MonitorIconState.Off ||
@@ -52,7 +61,7 @@ internal static class ConfigurationUiChecks
             if(tabs.TabPages[3].Text!="Study Collections")throw new Exception("Study tab must be named Study Collections.");
             var generalPages=tabs.TabPages[0].Controls.OfType<TabControl>().Single();
             if(tabs.TabPages[0].Text!="General"||tabs.TabPages[0].ImageKey!="general"||generalPages.TabCount!=3)throw new Exception("General must contain three configuration tabs.");
-            var expectedGeneral=new[]{("Database Configuration","database",1),("Price-Sync Configurations","priceSync",2),("Regeneration Configurations","regeneration",3)};
+            var expectedGeneral=new[]{("Database Configuration","database",1),("Price-Sync Configurations","priceSync",3),("Regeneration Configurations","regeneration",3)};
             for(int g=0;g<3;g++)
             {
                 var page=generalPages.TabPages[g];var expected=expectedGeneral[g];
@@ -280,12 +289,13 @@ internal static class ConfigurationUiChecks
             Descendants(pages.TabPages[0]).OfType<NumericUpDown>().Single(n=>n.Name=="StudySqlTimeoutSeconds").Value=480;
             Descendants(pages.TabPages[0]).OfType<NumericUpDown>().Single(n=>n.Name=="StudyBatchSize").Value=2500;
             Descendants(pages.TabPages[0]).OfType<NumericUpDown>().Single(n=>n.Name=="CheckpointEveryBars").Value=7500;
+            Descendants(pages.TabPages[0]).OfType<NumericUpDown>().Single(n=>n.Name=="TickThrottleMilliseconds").Value=250;
             var backupPoll=Descendants(pages.TabPages[0]).OfType<NumericUpDown>().Single(n=>n.Name=="BackupPollSeconds");backupPoll.Value=75;
             Descendants(pages.TabPages[0]).OfType<NumericUpDown>().Single(n=>n.Name=="PriceReconciliationSeconds").Value=180;
             allowLocalSave=false;draftForm.Close();Application.DoEvents();
             if(draftForm.IsDisposed||!draftForm.Visible)throw new Exception("Cancel must keep a dialog with unsaved database settings open.");
             allowLocalSave=true;draftForm.Close();Application.DoEvents();
-            if(SettingsFile.Load(promptPath).PriceReconciliationSeconds!=180||SettingsFile.Load(promptPath).PriceHistoryMinutes!=123||SettingsFile.Load(promptPath).PollSeconds!=75||SettingsFile.Load(promptPath).StudySqlTimeoutSeconds!=480||SettingsFile.Load(promptPath).StudyBatchSize!=2500||SettingsFile.Load(promptPath).CheckpointEveryBars!=7500)throw new Exception("Save on close must persist price reconciliation, database catch-up, backup reconciliation and study limits.");
+            if(SettingsFile.Load(promptPath).TickThrottleMilliseconds!=250||SettingsFile.Load(promptPath).PriceReconciliationSeconds!=180||SettingsFile.Load(promptPath).PriceHistoryMinutes!=123||SettingsFile.Load(promptPath).PollSeconds!=75||SettingsFile.Load(promptPath).StudySqlTimeoutSeconds!=480||SettingsFile.Load(promptPath).StudyBatchSize!=2500||SettingsFile.Load(promptPath).CheckpointEveryBars!=7500)throw new Exception("Save on close must persist price reconciliation, database catch-up, backup reconciliation and study limits.");
         }
         bool contractSaved=false;
         using(var edit=new TickerContractForm(new(51,12,"NQ#F","NQZ6","FUT","1","1 Min",1),new(){Symbol="NQ",LocalSymbol="NQZ6",SecurityType="FUT",Expiry="202612"},(local,expiry,id,ct)=>{contractSaved=local=="NQH7"&&expiry=="202703"&&id is null;return Task.CompletedTask;}))
@@ -327,6 +337,11 @@ internal static class ConfigurationUiChecks
             int scopedLoads=0;
             using var importer=new ImportPricesPanel(()=>settings.ConnectionString,_=>Task.CompletedTask,ct=>{scopedLoads++;return Task.FromResult(new List<StudyTicker>());},new(51,12,"NQ#F","NQZ6","FUT","1","1 Min",1));
             importer.RefreshTickersAsync(CancellationToken.None).GetAwaiter().GetResult();
+            var contained=new PriceImportPlan(12,"NQ","1","1 Min",51,new([new(120,1,2,1,2,10),new(180,2,3,2,3,20)],true,60),new(4,60,240,"test"),PriceImportAction.NoChange);
+            importer.ShowPreview(contained);
+            var commit=Descendants(importer).OfType<Button>().Single(b=>b.Text.StartsWith("Import reviewed"));
+            if(!commit.Enabled||Descendants(importer).OfType<CheckBox>().Any()||!Descendants(importer).OfType<TextBox>().Any(t=>t.Text.Contains("UPDATE/INSERT")))
+                throw new Exception("Contained imports must update immediately without a force checkbox.");
             if(scopedLoads!=0||Descendants(importer).OfType<ComboBox>().Count()!=1||Descendants(importer).OfType<Button>().Any(b=>b.Text=="Refresh Tickers"))
                 throw new Exception("Scoped import must use the selected ticker without loading or selecting tickers.");
         }

@@ -1,0 +1,63 @@
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals"><ProjectGuid>{244FD3BB-C132-41D1-B483-1C5922971122}</ProjectGuid><WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion></PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType><PlatformToolset>v145</PlatformToolset>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
+    <WholeProgramOptimization Condition="'$(Configuration)'=='Release'">true</WholeProgramOptimization>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <Import Project="..\FIGSignalCpp\build\NativeStudies.props" />
+  <PropertyGroup>
+    <OutDir>$(MSBuildProjectDirectory)\bin\$(Configuration)\</OutDir><IntDir>$(MSBuildProjectDirectory)\obj\native\$(Configuration)\</IntDir>
+    <TargetName>FIGSignalBacktest</TargetName>
+  </PropertyGroup>
+  <ItemGroup>
+    <AvailableHostPack Include="$(ProgramW6432)\dotnet\packs\Microsoft.NETCore.App.Host.win-x64\10.*\runtimes\win-x64\native\nethost.h" />
+    
+    <ClCompile Include="main.cpp" /><ClCompile Include="bridge.cpp" /><ClCompile Include="account.cpp"><FloatingPointModel>Strict</FloatingPointModel></ClCompile>
+    <ClCompile Include="..\FIGSignalCpp\src\studies\collection_plugin.cpp" />
+    <ClCompile Include="..\FIGSignalCpp\src\infrastructure\protected_data.cpp" />
+    <ClCompile Include="native_command.cpp" />
+    <ClCompile Include="..\FIGSignalCpp\src\studies\backtest.cpp" />
+    <ClCompile Include="..\FIGSignalCpp\src\studies\study_report.cpp" />
+    <ClCompile Include="..\FIGSignalCpp\src\database\database.cpp" />
+    <ClCompile Include="..\FIGSignalCpp\src\prices\price_aggregator.cpp" />
+    <ProjectReference Include="MarketTrend\FIG.StudyCollections.MarketTrend.vcxproj"><LinkLibraryDependencies>false</LinkLibraryDependencies></ProjectReference>
+    <ProjectReference Include="L2Gen\FIG.StudyCollections.L2Gen.vcxproj"><LinkLibraryDependencies>false</LinkLibraryDependencies></ProjectReference>
+    <ProjectReference Include="..\FIGSignalCpp\FIGStudyCollection.ADX.vcxproj"><LinkLibraryDependencies>false</LinkLibraryDependencies></ProjectReference>
+    <ProjectReference Include="..\FIGSignalCpp\FIGStudyCore.vcxproj" />
+  </ItemGroup>
+  <Target Name="LocateHostPack" BeforeTargets="PrepareForBuild">
+    <PropertyGroup><HostHeaders>@(AvailableHostPack)</HostHeaders><HostHeader>$(HostHeaders.Split(';')[0])</HostHeader></PropertyGroup>
+    <ItemGroup><HostPack Include="$(HostHeader)" /></ItemGroup>
+    <Error Condition="'@(HostPack)'==''" Text="Install the x64 .NET 10 SDK." />
+    <PropertyGroup><HostPath>@(HostPack->'%(RootDir)%(Directory)',';')</HostPath></PropertyGroup>
+    <ItemGroup>
+      <ClCompile Update="main.cpp"><AdditionalIncludeDirectories>$(HostPath);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile>
+    </ItemGroup>
+  </Target>
+  <ItemDefinitionGroup><Link><AdditionalDependencies>odbc32.lib;bcrypt.lib;crypt32.lib;advapi32.lib;%(AdditionalDependencies)</AdditionalDependencies><SubSystem>Console</SubSystem></Link></ItemDefinitionGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+
+  <Target Name="PackageEngine" AfterTargets="Build">
+    <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(OutDir)FigSignalBacktestCpp.exe" />
+    <ItemGroup Condition="'$(Configuration)'=='Release'">
+      <NativeDeploymentPlugin Include="$(OutDir)Plugins\MarketTrend\FIG.StudyCollections.MarketTrend.dll;$(OutDir)Plugins\L2Gen\FIG.StudyCollections.L2Gen.dll;$(MSBuildProjectDirectory)\..\FIGSignalCpp\x64\Release\FIGStudyCollection.ADX.dll" />
+    </ItemGroup>
+    <Copy Condition="'$(Configuration)'=='Release'" SourceFiles="$(TargetPath)" DestinationFiles="$(OutDir)NativeOnly\FigSignalBacktestCpp.exe" SkipUnchangedFiles="true" />
+    <Copy Condition="'$(Configuration)'=='Release'" SourceFiles="@(NativeDeploymentPlugin)" DestinationFolder="$(OutDir)NativeOnly" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\..\FIGSignalCpp\x64\$(Configuration)\FIGStudyCollection.ADX.dll" DestinationFolder="$(OutDir)" />
+    <Copy SourceFiles="@(HostPack->'%(RootDir)%(Directory)nethost.dll')" DestinationFolder="$(OutDir)" />
+    <Exec Command="dotnet publish &quot;$(MSBuildProjectDirectory)\FigBacktest.Engine.csproj&quot; -c $(Configuration) -o &quot;$(MSBuildProjectDirectory)\bin\$(Configuration)&quot;" />
+    <PropertyGroup><LadxRoot>$(MSBuildProjectDirectory)\..\..\FIGSignalCollection\FIG.StudyCollections.LADX</LadxRoot></PropertyGroup>
+    <Exec Condition="Exists('$(LadxRoot)\FIG.StudyCollections.LADX.csproj')" Command="dotnet build &quot;$(LadxRoot)\FIG.StudyCollections.LADX.csproj&quot; -c $(Configuration)" />
+    <Copy Condition="Exists('$(LadxRoot)\FIG.StudyCollections.LADX.csproj')" SourceFiles="$(LadxRoot)\bin\$(Configuration)\net10.0\FIG.StudyCollections.LADX.dll;$(LadxRoot)\plugin.json" DestinationFolder="$(OutDir)Plugins\LADX" />
+  </Target>
+</Project>
+
+

@@ -21,6 +21,7 @@
     <ClInclude Include="src\ChartView.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="src\StudyUi.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="src\LegendGrid.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\StudyLineDialog.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="src\AppPreferences.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="src\AppUi.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="src\Theme.h"><Filter>Header Files</Filter></ClInclude>

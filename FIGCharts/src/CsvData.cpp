@@ -5,6 +5,7 @@
 #include <cwctype>
 #include <sstream>
 #include <set>
+#include <map>
 #include <cmath>
 #include <stdexcept>
 #include <algorithm>
@@ -84,19 +85,56 @@ CsvData parse(std::istream& in) {
     return data;
 }
 }
+void updateChannels(CsvData& data, size_t first) {
+    auto key=[](std::string name){
+        for(char& c:name) if(c>='a' && c<='z') c=static_cast<char>(c-'a'+'A');
+        return name;
+    };
+    std::map<std::string,size_t> columns;
+    for(size_t i=0;i<data.studies.size();++i) columns.emplace(key(data.studies[i].name),i);
+    for(const auto& [upper,index]:columns){
+        auto tagged=[&](const std::string& suffix){return upper==suffix || upper.ends_with("_"+suffix);};
+        if(!tagged("DONCHIANCHANNEL_UPPER") && !tagged("BB_UPPER"))continue;
+        auto base=upper.substr(0,upper.size()-6);
+        auto lower=columns.find(base+"_LOWER");
+        if(lower==columns.end() || data.studies[index].structured || data.studies[lower->second].structured)continue;
+        auto found=columns.find(base);
+        size_t start=first, dest=data.studies.size();
+        if(found==columns.end()){
+            auto name=data.studies[index].name;
+            data.studies.push_back({name.substr(0,name.size()-6),{}});
+            start=0;
+        }else{
+            dest=found->second;
+            if(data.studies[dest].channelLower.empty())continue;
+        }
+        auto copyTail=[start](auto& to,const auto& from){
+            to.resize(from.size());
+            std::copy(from.begin()+start,from.end(),to.begin()+start);
+        };
+        copyTail(data.studies[dest].values,data.studies[index].values);
+        copyTail(data.studies[dest].channelLower,data.studies[lower->second].values);
+    }
+}
 CsvData CsvData::load(const std::filesystem::path& path) {
     std::ifstream probe(path, std::ios::binary);
     char signature[8]{}; probe.read(signature, sizeof(signature));
     auto extension = path.extension().wstring();
     std::transform(extension.begin(), extension.end(), extension.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
     if (std::memcmp(signature, "FIGDATA\0", 8) == 0 || extension == L".figdata" || extension == L".raw" || extension == L".bin")
-        return binary::load(path);
+        { auto data=binary::load(path); updateChannels(data); return data; }
     std::ifstream in(path);
     if (!in) throw std::runtime_error("Cannot open CSV file.");
-    return parse(in);
+    auto data=parse(in); updateChannels(data); return data;
 }
 void testCsv() {
     std::istringstream good("\xef\xbb\xbfRawTime,Open,High,Low,Close,Volume,MA,Reason\r\n100,2,4,1,3,10,,\"a,b\"\r\n160,3,5,2,4,20,3.5,\"line\ntext\"\r\n");
+    CsvData bands;
+    bands.studies={{"fast_BB_Lower",{2}},{"fast_BB_Upper",{5}},{"slow_DONCHIANCHANNEL_UPPER",{8}},{"slow_DONCHIANCHANNEL_LOWER",{3}}};
+    updateChannels(bands);
+    if(bands.studies.size()!=6 || bands.studies[4].name!="fast_BB" || bands.studies[4].values[0]!=5 ||
+        bands.studies[4].channelLower[0]!=2 || bands.studies[5].channelLower[0]!=3)
+        throw std::runtime_error("Channel pairing failed");
     auto d = parse(good);
     if (d.time.size() != 2 || d.studies.size() != 1 || d.studies[0].values[0] != Chart::NoValue || d.studies[0].values[1] != 3.5) throw std::runtime_error("CSV regression failed");
     for (auto text : {"RawTime,Open,High,Low,Close\n1,3,2,1,2\n", "RawTime,Open,High,Low,Close\n1,1,2,0,1\n1,1,2,0,1\n", "RunId,NetProfit\nx,2\n", "RawTime,Open,High,Low,Close\n1,nan,2,0,1\n", "RawTime,Open,High,Low,Close\n1,1,2,0\n"}) {

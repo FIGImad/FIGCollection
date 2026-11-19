@@ -80,3 +80,49 @@ the requested display timezone at presentation time, without changing bar keys.
 .NET reader:
   FIGCommon.Utilities.StudyValueCodec.Decode(studiesBytes)
 Authoritative writer: FIGCommon/Utilities/StudyValueCodec.cs.
+
+FIGDATA file studies (independent of database FIGS):
+  Header/column descriptors remain 128 bytes, little endian. Accept v1 and v2.
+  Always use columnsOffset; late-added columns may relocate the descriptor table.
+  Type 5 = DictionaryJson (v2 only), role 7 = study, display 3 = StructuredPanel.
+  Types 1..3 remain numeric; type 4 remains ordinary DictionaryText.
+  DictionaryJson uses uint32 row codes and a dictionary containing uint32 count,
+  then uint32 UTF-8 byte length + JSON object/array bytes for each entry.
+  Validity is LSB-first (row / 8, bit row % 8); no bitmap means all valid.
+  Missing rows are not dictionary entry zero. Entries are parsed once and retained.
+  Bounds, dictionary lengths/codes, UTF-8 and JSON are validated on load.
+  JSON details follow the active bar in the optional modeless Study Properties dialog.
+  TrendScore schema 1 displays supplied Overall and Tag/Direction/Trend/Weight/Score;
+  Tag identifies rows. A property tree and selectable raw JSON retain all fields,
+  including unknown schemas. Missing rows clear details. Numeric non-overlay
+  studies retain their lower numeric chart. Arbitrary text is not inferred as JSON.
+
+Legacy compatibility: the exact names MT_TrendScore, MT_PositiveTrendScore and
+MT_NegativeTrendScore may also use type 4 when every dictionary entry is a JSON
+object with numeric Overall and array TagScores. Other text remains text.
+
+
+TriggerCandidates / SchemaVersion 1:
+  Typed DictionaryJson studies use the existing FIGDATA v2 transport.
+  Selected Trigger is separate from the ordered Candidates table. Selected=null
+  means no selected trigger; Selected.Side=0 is valid. PositionSide is independent.
+  Display exact numeric tokens; TriggerValue is an identifier, not a price.
+  Candidate array order and duplicate occurrences are preserved; Order is shown
+  verbatim. No candidate is automatically highlighted as the selected trigger.
+  Direction is derived only from Side: LONG, SHORT or NEUTRAL.
+  CandidatesEvaluated=false clears candidates and reports not evaluated;
+  true with an empty array reports evaluated with no nonzero-side candidates.
+  Unknown versions use the property tree and raw JSON. Type-4 L2_TRIGGERCANDIDATES is supported only when every dictionary entry
+  declares TriggerCandidates schema 1 with the required fields. Other text
+  remains text. Prefer v2 typed JSON for new exports.
+
+
+Study Properties starts disabled. Enable View > Study properties dialog and
+use Study Selection to filter and add JSON studies as closable tabs. Closing the dialog disables it; numeric
+non-overlay studies continue to use their lower chart.
+
+
+JSON studies are excluded from Studies Legend and its picker. JSONTABS at the
+workspace tail stores the active tab and ordered study names; legacy JSON
+legend entries migrate into Study Properties tabs on workspace load.
+

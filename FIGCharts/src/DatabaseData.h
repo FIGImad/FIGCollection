@@ -86,13 +86,20 @@ inline std::wstring databaseHistoryQuery(int32_t maxBars){
  if(maxBars<0)throw std::runtime_error("Invalid database history limit.");
  return std::wstring(L"SELECT * FROM (SELECT ")+(maxBars?L"TOP ("+std::to_wstring(maxBars)+L") ":L"")+L"StudyColId,RawTime,[Open],High,Low,[Close],Volume,Studies FROM dbo.StudyHistory WHERE StudyColId=? AND RawTime>=? AND RawTime<?"+(maxBars?L" ORDER BY RawTime DESC":L"")+L") recent ORDER BY RawTime";
 }
-inline CsvData databasePrices(const std::wstring& connection,int32_t id,int64_t from=INT64_MIN,int64_t to=INT64_MAX,int32_t maxBars=0,bool livePoll=false){
+inline CsvData databasePrices(const std::wstring& connection,int32_t id,int64_t from=INT64_MIN,int64_t to=INT64_MAX,int32_t maxBars=0,bool livePoll=false,int mode=0){
  auto readerStart=DatabaseClock::now();DatabaseLoadPerformance perf;
  Database db(connection);perf.connect=databaseSeconds(readerStart);auto executeStart=DatabaseClock::now();
  // Limit on the server before transferring and decoding the large study payloads.
  // TOP is a validated integer; selection/range values remain bound parameters.
  if(maxBars<0)throw std::runtime_error("Invalid database history limit.");
  auto query=databaseHistoryQuery(maxBars);
+ if(mode){
+  if(mode<1||mode>4)throw std::runtime_error("Invalid projection mode.");
+  query=L"SELECT p.StudyColId,p.RawTime,p.[Open],p.High,p.Low,p.[Close],p.Volume,p.Studies FROM dbo.StudyHistoryProjection p "
+        L"JOIN dbo.StudyHistory h ON h.StudyColId=p.StudyColId AND h.RawTime=p.AnchorTime "
+        L"WHERE p.StudyColId=? AND p.AnchorTime=? AND p.RawTime<? AND p.Mode="+std::to_wstring(mode)+
+        L" AND p.AnchorChecksum=BINARY_CHECKSUM(h.[Open],h.High,h.Low,h.[Close],h.Volume,h.Studies) ORDER BY p.RawTime";
+ }
  sqlCheck(SQLPrepareW(db.statement,reinterpret_cast<SQLWCHAR*>(query.data()),SQL_NTS),SQL_HANDLE_STMT,db.statement);
  SQLLEN n=0;sqlCheck(SQLBindParameter(db.statement,1,SQL_PARAM_INPUT,SQL_C_SLONG,SQL_INTEGER,0,0,&id,0,&n),SQL_HANDLE_STMT,db.statement);sqlCheck(SQLBindParameter(db.statement,2,SQL_PARAM_INPUT,SQL_C_SBIGINT,SQL_BIGINT,0,0,&from,0,&n),SQL_HANDLE_STMT,db.statement);sqlCheck(SQLBindParameter(db.statement,3,SQL_PARAM_INPUT,SQL_C_SBIGINT,SQL_BIGINT,0,0,&to,0,&n),SQL_HANDLE_STMT,db.statement);sqlCheck(SQLExecute(db.statement),SQL_HANDLE_STMT,db.statement);
  perf.execute=databaseSeconds(executeStart);
@@ -115,6 +122,7 @@ inline CsvData databasePrices(const std::wstring& connection,int32_t id,int64_t 
  auto sortStart=DatabaseClock::now();
  std::sort(out.studies.begin(),out.studies.end(),[](const Series& a,const Series& b){return a.name<b.name;});
  if(out.time.empty()&&!livePoll)throw std::runtime_error("No history is available for this study collection.");
+ if(!livePoll)updateChannels(out);
  perf.build+=databaseSeconds(sortStart);perf.bars=out.time.size();perf.studies=out.studies.size();perf.reader=databaseSeconds(readerStart);perf.available=true;if(!livePoll)lastDatabasePerformance=perf;return out;
 }
 // Incoming rows start at the prior last UTC timestamp. Replace that bar and
@@ -127,13 +135,14 @@ inline bool mergeDatabaseTail(CsvData& target,const CsvData& incoming){
  auto differs=[&](const auto& old,const auto& next){if(old.size()!=cut+next.size())return true;for(size_t i=0;i<next.size();++i)if(!same(old[cut+i],next[i]))return true;return false;};
  changed=changed||differs(target.time,incoming.time)||differs(target.open,incoming.open)||differs(target.high,incoming.high)||differs(target.low,incoming.low)||differs(target.close,incoming.close)||differs(target.volume,incoming.volume);
  std::unordered_map<std::string,const Series*> source;for(auto& s:incoming.studies)source.emplace(s.name,&s);
- for(auto& s:target.studies){auto it=source.find(s.name);if(it!=source.end()){changed=changed||differs(s.values,it->second->values);source.erase(it);}else for(size_t i=cut;i<s.values.size();++i)if(!std::isnan(s.values[i]))changed=true;}
+ for(auto& s:target.studies){if(!s.channelLower.empty()){source.erase(s.name);continue;}auto it=source.find(s.name);if(it!=source.end()){changed=changed||differs(s.values,it->second->values);source.erase(it);}else for(size_t i=cut;i<s.values.size();++i)if(!std::isnan(s.values[i]))changed=true;}
  if(!source.empty())changed=true;if(!changed)return false;
  auto replace=[&](auto& old,const auto& next){old.resize(cut+next.size());std::copy(next.begin(),next.end(),old.begin()+cut);};
  replace(target.time,incoming.time);replace(target.open,incoming.open);replace(target.high,incoming.high);replace(target.low,incoming.low);replace(target.close,incoming.close);replace(target.volume,incoming.volume);
  source.clear();for(auto& s:incoming.studies)source.emplace(s.name,&s);
- for(auto& s:target.studies){auto it=source.find(s.name);s.values.resize(target.time.size(),NAN);if(it==source.end())std::fill(s.values.begin()+cut,s.values.end(),NAN);else{std::copy(it->second->values.begin(),it->second->values.end(),s.values.begin()+cut);source.erase(it);}}
+ for(auto& s:target.studies){if(!s.channelLower.empty()){source.erase(s.name);continue;}auto it=source.find(s.name);s.values.resize(target.time.size(),NAN);if(it==source.end())std::fill(s.values.begin()+cut,s.values.end(),NAN);else{std::copy(it->second->values.begin(),it->second->values.end(),s.values.begin()+cut);source.erase(it);}}
  for(auto& [name,s]:source){Series added{name,std::vector<double>(target.time.size(),NAN)};std::copy(s->values.begin(),s->values.end(),added.values.begin()+cut);target.studies.push_back(std::move(added));}
+ updateChannels(target,cut);
  return true;
 }
 

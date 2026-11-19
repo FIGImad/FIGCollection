@@ -1,8 +1,18 @@
 #pragma once
 // Included with the main window's shared state.
-enum { FinStudy=1300, FinAum, FinMultiplier, FinCommission, FinQuantity, FinAllocation, FinReinvest, FinApply, FinRemove, FinValues, FinSides, FinStamp, FinCompact, FinWinLoss, FinSelectAll, FinDeselectAll, FinSummary, FinAutoScroll };
+enum { FinStudy=1300, FinAum, FinMultiplier, FinCommission, FinQuantity, FinAllocation, FinReinvest, FinApply, FinRemove, FinValues, FinSides, FinStamp, FinCompact, FinWinLoss, FinSelectAll, FinDeselectAll, FinSummary, FinAutoScroll, FinSectionSettings, FinSectionSummary, FinSectionMetrics, FinSectionSides, FinExcludeUnchecked, FinSideFilter, FinSideFilterLabel, FinSideFilterClear };
 FinancialResult financialResult;
 bool financialCompact=false, financialAutoScroll=false;
+bool financialSectionOpen[]{true,true,true,true};
+std::vector<std::pair<HWND,RECT>> financialSettingsControls;
+int financialMinimumClientHeight(){
+    int height=42+12+(financialCompact?2:4)*30;
+    if(!financialCompact && financialSectionOpen[0])height+=218;
+    if(financialSectionOpen[1])height+=60;
+    if(financialSectionOpen[2])height+=60;
+    if(!financialCompact && financialSectionOpen[3])height+=218;
+    return height;
+}
 double financialScrolledSide=std::numeric_limits<double>::quiet_NaN();
 std::map<double,int> financialSideMetricRows;
 RECT financialExpandedRect{};
@@ -35,6 +45,7 @@ void fitFinancialCompact() {
 }
 
 bool syncingFinancial=false;
+std::string financialUiTestError;
 std::vector<int> financialRowColors;
 std::vector<double> financialSideRows;
 enum class FinancialMetric { Number, TotalBars, AllFrequency, SideFrequency, SideClosed, SideWinLoss };
@@ -50,6 +61,8 @@ void setFinancialCompact(bool compact) {
     if(compact==financialCompact) return;
     if(compact) GetWindowRect(financialWindow,&financialExpandedRect);
     financialCompact=compact;
+    // Update the virtual row count before resizing can trigger custom drawing.
+    ListView_SetItemCountEx(financialSummary,summaryCount(),LVSICF_NOINVALIDATEALL|LVSICF_NOSCROLL);
     SendDlgItemMessage(financialWindow,FinCompact,BM_SETCHECK,compact?BST_CHECKED:BST_UNCHECKED,0);
     for(HWND h=GetWindow(financialWindow,GW_CHILD);h;h=GetWindow(h,GW_HWNDNEXT)) {
         int id=GetDlgCtrlID(h);if(id!=FinValues && id!=FinSummary && id!=FinCompact && id!=FinAutoScroll && id!=1950 && id!=1951 && id!=1953) ShowWindow(h,compact?SW_HIDE:SW_SHOW);
@@ -82,7 +95,7 @@ const std::wstring& financialValue(size_t row) {
 std::wstring financialCell(size_t row,int column){return row<financialRows.size()?(column==0?financialRows[row].name:financialValue(row)):L"";}
 void updateFinancial() {
     if(!financialValues || (!testing && !IsWindowVisible(financialWindow)))return;
-    size_t bar=selectedBar();if(financialResult.bars.empty() || bar>=financialResult.bars.size())return;
+    size_t bar=selectedBar();if(financialResult.bars.empty() || bar>=financialResult.bars.size() || bar>=data.time.size())return;
     bool changed=financialDisplayBar!=bar;financialDisplayBar=bar;
     if(changed&&financialLiveRowsPending){financialRowsDirty=true;financialLiveRowsPending=false;rebuildFinancial();}
     if(financialRowsDirty){
@@ -142,40 +155,85 @@ void refreshFinancialData(bool live,size_t changedFrom) {
     if(financialSides) rebuildFinancial();
     updateFinancial();
 }
+bool financialSideMatches(double side,std::wstring filter){
+    auto first=filter.find_first_not_of(L" \t");if(first==std::wstring::npos)return true;
+    filter=filter.substr(first,filter.find_last_not_of(L" \t")-first+1);
+    // Plain text and SQL-style %text% both mean contains.
+    if(!filter.empty() && filter.front()==L'%')filter.erase(0,1);
+    if(!filter.empty() && filter.back()==L'%')filter.pop_back();
+    return wide(sideName(side)).find(filter)!=std::wstring::npos;
+}
+void refreshSignalReport();
+void financialSelectionChanged(bool recalculate){
+    if(recalculate){financialResult=calculateFinancial(data,financialConfig);signalNavigationBar=SIZE_MAX;financialDisplayBar=SIZE_MAX;}
+    financialRowsDirty=true;options.signalStyles=financialConfig.sides;updateFinancial();
+    SetDlgItemTextW(financialWindow,0x7ffe,financialConfig.excludeUnchecked?L"Unchecked SIDEs are excluded from trades, P/L and commission.\nbar_Frq = active bar count_signal count":L"Unchecked = white bars and hidden side rows; totals still include all trades.\nbar_Frq = active bar count_signal count");
+    InvalidateRect(financialSides,nullptr,FALSE);redraw();
+    if(signalReportWindow && IsWindowVisible(signalReportWindow))refreshSignalReport();saveStudies();
+}
 void rebuildFinancial() {
     if(!financialSides) return;
-    syncingFinancial=true;ListView_DeleteAllItems(financialSides);financialSideRows.clear();
+    wchar_t filterText[101]{};GetDlgItemTextW(financialWindow,FinSideFilter,filterText,101);std::wstring filter=filterText;
+    bool visible=(GetWindowLongPtr(financialSides,GWL_STYLE)&WS_VISIBLE)!=0;
+    syncingFinancial=true;SendMessage(financialSides,WM_SETREDRAW,FALSE,0);ListView_DeleteAllItems(financialSides);financialSideRows.clear();
     for(const auto& [side,points]:financialResult.sides) {
+        if(!financialSideMatches(side,filter))continue;
         auto style=financialConfig.sides.at(side); int row=static_cast<int>(financialSideRows.size());financialSideRows.push_back(side);
         auto name=wide(sideName(side));LVITEMW item{};item.mask=LVIF_TEXT;item.iItem=row;item.pszText=name.data();ListView_InsertItem(financialSides,&item);
         ListView_SetCheckState(financialSides,row,style.show);
         ListView_SetItemText(financialSides,row,1,const_cast<wchar_t*>(L"Change color..."));
     }
     syncingFinancial=false;
+    SendMessage(financialSides,WM_SETREDRAW,TRUE,0);
+    // WM_SETREDRAW(TRUE) sets WS_VISIBLE; preserve collapsed/compact sections.
+    if(!visible)ShowWindow(financialSides,SW_HIDE);
+    RedrawWindow(financialSides,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_FRAME|RDW_ALLCHILDREN);
+    SetDlgItemTextW(financialWindow,FinSelectAll,filter.empty()?L"Select all":L"Select matching");
+    SetDlgItemTextW(financialWindow,FinDeselectAll,filter.empty()?L"Deselect all":L"Deselect matching");
 }
 void layoutFinancial() {
-    RECT r;GetClientRect(financialWindow,&r);int width=std::max(100L,r.right-24),fixedHeight=financialSummaryHeight();
-    int top=financialCompact?42:230;
-    fixedHeight=std::min(fixedHeight,std::max(120,static_cast<int>(r.bottom)-top-(financialCompact?120:200)));
-    if(GetDlgItem(financialWindow,1953))layoutPanelFontControls(financialWindow,r.right-120,financialCompact?4:194);
-    ShowWindow(financialSummary,SW_SHOW);
-    MoveWindow(financialSummary,12,top,width,fixedHeight,TRUE);
-    int nameWidth=std::max(100,width*62/100);ListView_SetColumnWidth(financialSummary,0,nameWidth);ListView_SetColumnWidth(financialSummary,1,width-nameWidth-4);
-    int sidesTop=top+fixedHeight+6;
-    if(financialCompact){
-        MoveWindow(GetDlgItem(financialWindow,FinCompact),12,8,135,26,TRUE);
-        MoveWindow(GetDlgItem(financialWindow,FinAutoScroll),152,8,140,26,TRUE);
-        MoveWindow(financialValues,12,sidesTop,width,std::max(60L,r.bottom-sidesTop-12),TRUE);return;
+    if(!financialValues)return;
+    RECT r{};GetClientRect(financialWindow,&r);int width=std::max(0L,r.right-24);
+    // Do not copy old child pixels while moving controls. Repaint the complete
+    // hierarchy after all positions are settled, including exposed parent areas.
+    auto place=[&](HWND h,int x,int y,int w,int height,bool visible=true){
+        SetWindowPos(h,nullptr,x,y,std::max(0,w),std::max(0,height),SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOCOPYBITS|SWP_NOREDRAW|(visible?SWP_SHOWWINDOW:SWP_HIDEWINDOW));
+    };
+    place(GetDlgItem(financialWindow,FinCompact),12,8,135,26);
+    place(GetDlgItem(financialWindow,FinAutoScroll),152,8,140,26);
+    if(GetDlgItem(financialWindow,1953))layoutPanelFontControls(financialWindow,r.right-120,4);
+    int extra=std::max(0,static_cast<int>(r.bottom)-financialMinimumClientHeight());
+    int summaryHeight=financialSectionOpen[1]?60:0,metricsHeight=financialSectionOpen[2]?60:0,sidesHeight=!financialCompact&&financialSectionOpen[3]?218:0;
+    if(summaryHeight){int add=std::min(extra/2,std::max(0,financialSummaryHeight()-summaryHeight));summaryHeight+=add;extra-=add;}
+    if(metricsHeight){metricsHeight+=extra;extra=0;}else if(sidesHeight){sidesHeight+=extra;extra=0;}else if(summaryHeight)summaryHeight+=extra;
+    const wchar_t* names[]{L"Settings",L"Summary",L"SIDE metrics",L"SIDE visibility / colors"};
+    int y=42;
+    for(int section=0;section<4;++section){
+        bool available=!financialCompact || section==1 || section==2;
+        auto header=GetDlgItem(financialWindow,FinSectionSettings+section);
+        auto title=std::wstring(financialSectionOpen[section]?L"[-] ":L"[+] ")+names[section];
+        wchar_t old[100]{};GetWindowTextW(header,old,100);if(title!=old)SetWindowTextW(header,title.c_str());
+        place(header,12,y,width,26,available);if(available)y+=30;
+        bool open=available&&financialSectionOpen[section];
+        if(section==0){for(auto [h,rect]:financialSettingsControls)place(h,rect.left,y+rect.top-8,rect.right-rect.left,rect.bottom-rect.top,open);if(open)y+=218;}
+        if(section==1){place(financialSummary,12,y,width,summaryHeight,open);if(open)y+=summaryHeight;}
+        if(section==2){place(financialValues,12,y,width,metricsHeight,open);if(open)y+=metricsHeight;}
+        if(section==3){
+            place(GetDlgItem(financialWindow,0x7ffe),12,y,width,36,open);
+            place(GetDlgItem(financialWindow,FinSelectAll),12,y+40,120,28,open);
+            place(GetDlgItem(financialWindow,FinDeselectAll),142,y+40,120,28,open);
+            place(GetDlgItem(financialWindow,FinExcludeUnchecked),278,y+40,std::max(0,width-266),28,open);
+            place(GetDlgItem(financialWindow,FinSideFilterLabel),12,y+80,70,22,open);
+            place(GetDlgItem(financialWindow,FinSideFilter),86,y+76,std::max(0,width-150),26,open);
+            place(GetDlgItem(financialWindow,FinSideFilterClear),width-52,y+76,64,26,open);
+            place(financialSides,12,y+110,width,sidesHeight-110,open);
+        }
     }
-    MoveWindow(GetDlgItem(financialWindow,FinCompact),400,150,110,28,TRUE);
-    MoveWindow(GetDlgItem(financialWindow,FinAutoScroll),510,150,125,28,TRUE);
-    int infoTop=std::max(sidesTop+86,static_cast<int>(r.bottom)-210);
-    MoveWindow(financialValues,12,sidesTop,width,infoTop-sidesTop-8,TRUE);
-    MoveWindow(GetDlgItem(financialWindow,0x7ffe),12,infoTop,width,48,TRUE);
-    MoveWindow(GetDlgItem(financialWindow,FinSelectAll),12,infoTop+54,120,28,TRUE);
-    MoveWindow(GetDlgItem(financialWindow,FinDeselectAll),142,infoTop+54,120,28,TRUE);
-    MoveWindow(financialSides,12,infoTop+90,width,std::max(60L,r.bottom-infoTop-102),TRUE);
-    InvalidateRect(financialWindow,nullptr,TRUE);
+    int nameWidth=std::max(0,width*62/100);
+    for(auto list:{financialSummary,financialValues,financialSides}){
+        ListView_SetColumnWidth(list,0,nameWidth);ListView_SetColumnWidth(list,1,std::max(0,width-nameWidth-4-GetSystemMetrics(SM_CXVSCROLL)));
+    }
+    RedrawWindow(financialWindow,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN|RDW_FRAME);
 }
 bool filteringFinancialStudy=false;
 std::wstring financialStudyText(){auto combo=GetDlgItem(financialWindow,FinStudy);int length=GetWindowTextLengthW(combo);std::wstring text(length+1,L'\0');GetWindowTextW(combo,text.data(),length+1);text.resize(length);return text;}
@@ -195,6 +253,8 @@ void fillFinancialControls() {
     const double values[]{financialConfig.aum,financialConfig.multiplier,financialConfig.commission,financialConfig.quantity,financialConfig.allocation*100};
     for(int i=0;i<5;++i) SetDlgItemTextW(financialWindow,ids[i],financialNumber(values[i]).c_str());
     SendDlgItemMessage(financialWindow,FinWinLoss,BM_SETCHECK,financialConfig.showWinLoss?BST_CHECKED:BST_UNCHECKED,0);
+    SendDlgItemMessage(financialWindow,FinExcludeUnchecked,BM_SETCHECK,financialConfig.excludeUnchecked?BST_CHECKED:BST_UNCHECKED,0);
+    SetDlgItemTextW(financialWindow,0x7ffe,financialConfig.excludeUnchecked?L"Unchecked SIDEs are excluded from trades, P/L and commission.\nbar_Frq = active bar count_signal count":L"Unchecked = white bars and hidden side rows; totals still include all trades.\nbar_Frq = active bar count_signal count");
     SendDlgItemMessage(financialWindow,FinReinvest,BM_SETCHECK,financialConfig.reinvest?BST_CHECKED:BST_UNCHECKED,0);
 }
 LRESULT CALLBACK financialProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
@@ -202,13 +262,23 @@ LRESULT CALLBACK financialProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         if(msg>=WM_CTLCOLORMSGBOX && msg<=WM_CTLCOLORSTATIC) return themedControl(wp);
         if(msg==WM_COMMAND && LOWORD(wp)==FinStudy && HIWORD(wp)==CBN_EDITCHANGE && !filteringFinancialStudy){filterFinancialStudies(financialStudyText(),true);return 0;}
         if(msg==WM_CLOSE) { preferences.financialLegend=false;ShowWindow(hwnd,SW_HIDE);saveAppPreferences();return 0; }
-        if(msg==WM_GETMINMAXINFO) { reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize=financialCompact?POINT{430,42+financialSummaryHeight()+110}:POINT{640,230+financialSummaryHeight()+310};return 0; }
+        if(msg==WM_GETMINMAXINFO) { RECT minimum{0,0,financialCompact?430:640,financialMinimumClientHeight()};AdjustWindowRectEx(&minimum,static_cast<DWORD>(GetWindowLongPtr(hwnd,GWL_STYLE)),FALSE,static_cast<DWORD>(GetWindowLongPtr(hwnd,GWL_EXSTYLE)));reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize={minimum.right-minimum.left,minimum.bottom-minimum.top};return 0; }
+        if(msg==WM_COMMAND && LOWORD(wp)>=FinSectionSettings && LOWORD(wp)<=FinSectionSides){
+            int section=LOWORD(wp)-FinSectionSettings;financialSectionOpen[section]=!financialSectionOpen[section];
+            RECT client{},outer{};GetClientRect(hwnd,&client);GetWindowRect(hwnd,&outer);
+            int missing=financialMinimumClientHeight()-client.bottom;
+            if(missing>0)SetWindowPos(hwnd,nullptr,0,0,outer.right-outer.left,outer.bottom-outer.top+missing,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+            layoutFinancial();return 0;
+        }
         if(msg==WM_SIZE && financialValues) {layoutFinancial();return 0;}
+        if(msg==WM_COMMAND && LOWORD(wp)==FinSideFilter && HIWORD(wp)==EN_CHANGE){rebuildFinancial();return 0;}
+        if(msg==WM_COMMAND && LOWORD(wp)==FinSideFilterClear){SetDlgItemTextW(hwnd,FinSideFilter,L"");SetFocus(GetDlgItem(hwnd,FinSideFilter));return 0;}
+        if(msg==WM_COMMAND && LOWORD(wp)==FinExcludeUnchecked){financialConfig.excludeUnchecked=SendDlgItemMessage(hwnd,FinExcludeUnchecked,BM_GETCHECK,0,0)==BST_CHECKED;financialSelectionChanged(true);return 0;}
         if(msg==WM_COMMAND && (LOWORD(wp)==FinSelectAll || LOWORD(wp)==FinDeselectAll)) {
             financialRowsDirty=true;bool show=LOWORD(wp)==FinSelectAll;syncingFinancial=true;SendMessage(financialSides,WM_SETREDRAW,FALSE,0);
             for(size_t i=0;i<financialSideRows.size();++i){financialConfig.sides[financialSideRows[i]].show=show;ListView_SetCheckState(financialSides,static_cast<int>(i),show);}
             SendMessage(financialSides,WM_SETREDRAW,TRUE,0);syncingFinancial=false;options.signalStyles=financialConfig.sides;
-            InvalidateRect(financialSides,nullptr,TRUE);redraw();saveStudies();return 0;
+            financialSelectionChanged(financialConfig.excludeUnchecked);return 0;
         }
         if(msg==WM_COMMAND && LOWORD(wp)==FinWinLoss) {financialRowsDirty=true;financialConfig.showWinLoss=SendDlgItemMessage(hwnd,FinWinLoss,BM_GETCHECK,0,0)==BST_CHECKED;updateFinancial();saveStudies();return 0;}
         if(msg==WM_COMMAND && LOWORD(wp)==FinAutoScroll){financialAutoScroll=SendDlgItemMessage(hwnd,FinAutoScroll,BM_GETCHECK,0,0)==BST_CHECKED;financialScrolledSide=std::numeric_limits<double>::quiet_NaN();updateFinancial();return 0;}
@@ -229,6 +299,15 @@ LRESULT CALLBACK financialProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         }
         if(msg==WM_NOTIFY) {
             auto n=reinterpret_cast<NMHDR*>(lp);
+            if (n->code == NM_DBLCLK && (n->hwndFrom == financialSummary || n->hwndFrom == financialValues)) {
+                auto click = reinterpret_cast<NMITEMACTIVATE*>(lp);
+                if (click->iSubItem == 0 && click->iItem >= 0) {
+                    const auto row = n->hwndFrom == financialSummary ? summaryRow(click->iItem) : click->iItem + pinnedFinancialRows;
+                    if (size_t(row) < financialRows.size())
+                        copyLegendValue(hwnd, financialRows[row].name, financialValue(row));
+                }
+                return 0;
+            }
             if((n->hwndFrom==financialValues || n->hwndFrom==financialSummary) && n->code==LVN_GETDISPINFOW){
                 auto info=reinterpret_cast<NMLVDISPINFOW*>(lp);size_t row=n->hwndFrom==financialValues?info->item.iItem+pinnedFinancialRows:summaryRow(info->item.iItem);
                 if((info->item.mask&LVIF_TEXT) && row<financialRows.size()){
@@ -249,17 +328,18 @@ LRESULT CALLBACK financialProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
                     size_t i=n->hwndFrom==financialSummary?summaryRow(static_cast<int>(d->nmcd.dwItemSpec)):d->nmcd.dwItemSpec+(n->hwndFrom==financialValues?pinnedFinancialRows:0);int color=0x8599b5;
                     if((n->hwndFrom==financialValues || n->hwndFrom==financialSummary) && i<financialRowColors.size()) color=financialRowColors[i];
                     if(n->hwndFrom==financialSides && i<financialSideRows.size()) color=financialConfig.sides.at(financialSideRows[i]).color;
+                    if(n->hwndFrom==financialSummary && i>=financialTopEnabled.size())return CDRF_DODEFAULT;
                     if(n->hwndFrom==financialSummary && !financialTopEnabled[i])color=0x707b8a;
                     d->clrText=RGB((color>>16)&255,(color>>8)&255,color&255);d->clrTextBk=appBackgroundColor();return CDRF_NEWFONT | (n->hwndFrom==financialSummary && !financialCompact?CDRF_NOTIFYPOSTPAINT:0);
                 }
             }
-            if(n->hwndFrom==financialSummary && n->code==NM_CUSTOMDRAW && !financialCompact){auto d=reinterpret_cast<NMLVCUSTOMDRAW*>(lp);if(d->nmcd.dwDrawStage==CDDS_ITEMPOSTPAINT){RECT r{};ListView_GetItemRect(financialSummary,static_cast<int>(d->nmcd.dwItemSpec),&r,LVIR_BOUNDS);r.left=4;r.right=18;r.top+=(r.bottom-r.top-14)/2;r.bottom=r.top+14;DrawFrameControl(d->nmcd.hdc,&r,DFC_BUTTON,DFCS_BUTTONCHECK|(financialTopEnabled[d->nmcd.dwItemSpec]?DFCS_CHECKED:0));return CDRF_DODEFAULT;}}
+            if(n->hwndFrom==financialSummary && n->code==NM_CUSTOMDRAW && !financialCompact){auto d=reinterpret_cast<NMLVCUSTOMDRAW*>(lp);if(d->nmcd.dwDrawStage==CDDS_ITEMPOSTPAINT){if(d->nmcd.dwItemSpec>=financialTopEnabled.size())return CDRF_DODEFAULT;RECT r{};ListView_GetItemRect(financialSummary,static_cast<int>(d->nmcd.dwItemSpec),&r,LVIR_BOUNDS);r.left=4;r.right=18;r.top+=(r.bottom-r.top-14)/2;r.bottom=r.top+14;DrawFrameControl(d->nmcd.hdc,&r,DFC_BUTTON,DFCS_BUTTONCHECK|(financialTopEnabled[d->nmcd.dwItemSpec]?DFCS_CHECKED:0));return CDRF_DODEFAULT;}}
             if(n->hwndFrom==financialSides && !syncingFinancial) {
                 auto changed=[&]() { financialRowsDirty=true;options.signalStyles=financialConfig.sides;updateFinancial();InvalidateRect(financialValues,nullptr,FALSE);InvalidateRect(financialSides,nullptr,FALSE);redraw();saveStudies(); };
                 if(n->code==LVN_ITEMCHANGED) {
                     auto c=reinterpret_cast<NMLISTVIEW*>(lp);
                     if(c->iItem>=0 && c->iItem<static_cast<int>(financialSideRows.size()) && ((c->uOldState^c->uNewState)&LVIS_STATEIMAGEMASK)) {
-                        financialConfig.sides[financialSideRows[c->iItem]].show=ListView_GetCheckState(financialSides,c->iItem)!=0;changed();
+                        financialConfig.sides[financialSideRows[c->iItem]].show=ListView_GetCheckState(financialSides,c->iItem)!=0;financialSelectionChanged(financialConfig.excludeUnchecked);
                     }
                 }
                 if(n->code==NM_CLICK) {
@@ -272,7 +352,7 @@ LRESULT CALLBACK financialProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
                 }
             }
         }
-    } catch(const std::exception& e) {MessageBoxA(hwnd,e.what(),"Financial legend",MB_ICONERROR);}
+    } catch(const std::exception& e) {if(testing)financialUiTestError=std::string(e.what())+" message="+std::to_string(msg)+" control="+std::to_string(LOWORD(wp));else MessageBoxA(hwnd,e.what(),"Financial legend",MB_ICONERROR);}
     return DefWindowProcW(hwnd,msg,wp,lp);
 }
 void showFinancial() {
@@ -292,11 +372,22 @@ void showFinancial() {
         SetPropW(child(L"BUTTON",L"Auto-scroll sides",FinAutoScroll,510,150,125,28,BS_AUTOCHECKBOX|WS_TABSTOP),L"FIGCharts.NoFocusBorder",reinterpret_cast<HANDLE>(1));
         SendDlgItemMessage(financialWindow,FinAutoScroll,BM_SETCHECK,financialAutoScroll?BST_CHECKED:BST_UNCHECKED,0);
         child(L"STATIC",L"Choose a Signal Study and press Apply / Calculate.",FinStamp,12,194,290,32);
+        financialSettingsControls.clear();
+        for(HWND h=GetWindow(financialWindow,GW_CHILD);h;h=GetWindow(h,GW_HWNDNEXT)){
+            int id=GetDlgCtrlID(h);if(id==FinCompact || id==FinAutoScroll)continue;
+            RECT rect{};GetWindowRect(h,&rect);MapWindowPoints(nullptr,financialWindow,reinterpret_cast<POINT*>(&rect),2);financialSettingsControls.emplace_back(h,rect);
+        }
+        for(int i=0;i<4;++i)child(L"BUTTON",L"",FinSectionSettings+i,12,0,618,26,WS_TABSTOP|BS_LEFT);
         financialSummary=child(WC_LISTVIEWW,L"",FinSummary,12,230,618,210,LVS_OWNERDATA|LVS_REPORT|LVS_SINGLESEL|WS_BORDER|WS_TABSTOP);
         ListView_SetExtendedListViewStyle(financialSummary,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER);
         financialValues=child(WC_LISTVIEWW,L"",FinValues,12,230,618,280,LVS_OWNERDATA|LVS_REPORT|LVS_SINGLESEL|WS_BORDER|WS_TABSTOP);
         child(L"BUTTON",L"Select all",FinSelectAll,12,530,120,28,WS_TABSTOP);
         child(L"BUTTON",L"Deselect all",FinDeselectAll,142,530,120,28,WS_TABSTOP);
+        child(L"BUTTON",L"Exclude unchecked from P/L",FinExcludeUnchecked,278,530,340,28,BS_AUTOCHECKBOX|WS_TABSTOP);
+        child(L"STATIC",L"Filter SIDEs",FinSideFilterLabel,12,560,70,22);
+        auto sideFilter=child(L"EDIT",L"",FinSideFilter,86,560,450,26,WS_BORDER|ES_AUTOHSCROLL|WS_TABSTOP);
+        SendMessage(sideFilter,EM_SETCUEBANNER,FALSE,reinterpret_cast<LPARAM>(L"Contains, e.g. 4.9 or %4.9%"));SendMessage(sideFilter,EM_SETLIMITTEXT,100,0);
+        child(L"BUTTON",L"Clear",FinSideFilterClear,550,560,64,26,WS_TABSTOP);
         financialSides=child(WC_LISTVIEWW,L"",FinSides,12,560,618,200,LVS_REPORT|LVS_SINGLESEL|WS_BORDER|WS_TABSTOP);
         ListView_SetExtendedListViewStyle(financialValues,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER);
         ListView_SetExtendedListViewStyle(financialSides,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_CHECKBOXES);
@@ -306,9 +397,10 @@ void showFinancial() {
     if(!GetDlgItem(financialWindow,1950))addPanelFontControls(financialWindow,1,550,194);
     fillFinancialControls();rebuildFinancial();layoutFinancial();applyTheme();
     preferences.financialLegend=true;saveAppPreferences();
-    ShowWindow(financialWindow,testing?SW_HIDE:SW_SHOW);updateFinancial();
+    if(!restoringWorkspace)ShowWindow(financialWindow,testing?SW_HIDE:SW_SHOW);updateFinancial();
     if(!testing) SetForegroundWindow(financialWindow);
 }
+
 
 
 

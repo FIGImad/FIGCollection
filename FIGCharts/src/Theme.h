@@ -11,6 +11,16 @@ LRESULT themedControl(WPARAM wp) {
     return reinterpret_cast<LRESULT>(appBackground());
 }
 struct EditPadding {int top=0,bottom=0;};
+LRESULT CALLBACK inputCursorProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR){
+    if(msg==WM_NCDESTROY){RemoveWindowSubclass(hwnd,inputCursorProc,id);return DefSubclassProc(hwnd,msg,wp,lp);}
+    if(msg==WM_SETCURSOR && reinterpret_cast<HWND>(wp)==hwnd && LOWORD(lp)==HTCLIENT){SetCursor(LoadCursor(nullptr,IDC_IBEAM));return TRUE;}
+    // Restore after native typing and synchronous filter/dropdown notifications finish.
+    auto cursor=GetCursor();
+    auto result=DefSubclassProc(hwnd,msg,wp,lp);
+    if(msg==WM_CHAR || msg==WM_KEYDOWN)SetCursor(cursor?cursor:LoadCursor(nullptr,IDC_IBEAM));
+    return result;
+}
+void preserveInputCursor(HWND hwnd){SetWindowSubclass(hwnd,inputCursorProc,0x46494743,0);}
 void paintPaddedEditFrame(HWND hwnd,HDC target=nullptr){
  RECT outer{},client{};GetWindowRect(hwnd,&outer);GetClientRect(hwnd,&client);POINT origin{};ClientToScreen(hwnd,&origin);OffsetRect(&client,origin.x-outer.left,origin.y-outer.top);
  RECT frame{0,0,outer.right-outer.left,outer.bottom-outer.top};auto dc=target?target:GetWindowDC(hwnd);int saved=SaveDC(dc);
@@ -44,12 +54,18 @@ LRESULT CALLBACK paddedEditProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR 
  return result;
 }
 void padSingleLineEdit(HWND hwnd){
+ preserveInputCursor(hwnd);
  if(GetWindowLongPtr(hwnd,GWL_STYLE)&ES_MULTILINE)return;
  // Editable comboboxes manage their own edit-child layout.
  wchar_t parentClass[32]{};GetClassNameW(GetParent(hwnd),parentClass,32);if(_wcsicmp(parentClass,L"ComboBox")==0)return;
  DWORD_PTR state=0;if(!GetWindowSubclass(hwnd,paddedEditProc,12,&state)){
   auto padding=new EditPadding;if(!SetWindowSubclass(hwnd,paddedEditProc,12,reinterpret_cast<DWORD_PTR>(padding))){delete padding;return;}
  }
+ SetWindowTheme(hwnd,L"",L""); // Disable the native themed edge and its cached paint state.
+ // The subclass owns the outer frame. Native borders otherwise paint a second
+ // edge around the shortened, vertically centered text area.
+ SetWindowLongPtr(hwnd,GWL_STYLE,GetWindowLongPtr(hwnd,GWL_STYLE)&~WS_BORDER);
+ SetWindowLongPtr(hwnd,GWL_EXSTYLE,GetWindowLongPtr(hwnd,GWL_EXSTYLE)&~(WS_EX_CLIENTEDGE|WS_EX_STATICEDGE));
  auto margins=SendMessage(hwnd,EM_GETMARGINS,0,0);auto dc=GetDC(hwnd);int inset=MulDiv(6,GetDeviceCaps(dc,LOGPIXELSX),96);ReleaseDC(hwnd,dc);
  SendMessage(hwnd,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,MAKELPARAM(std::max(int(LOWORD(margins)),inset),std::max(int(HIWORD(margins)),inset)));
  SetWindowPos(hwnd,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
@@ -95,9 +111,11 @@ LRESULT CALLBACK themedTabProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,D
  return result;
 }
 LRESULT CALLBACK themedButtonProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    // Let controls with their own color rendering reach the native owner-draw path.
+    if(GetPropW(hwnd,L"FIGCharts.CustomColorButton"))return DefSubclassProc(hwnd,msg,wp,lp);
     if(auto resource=GetPropW(hwnd,L"FIGCharts.IconResource");resource && (msg==WM_PAINT || msg==WM_PRINTCLIENT)) {
         PAINTSTRUCT ps{};auto dc=msg==WM_PAINT?BeginPaint(hwnd,&ps):reinterpret_cast<HDC>(wp);RECT r{};GetClientRect(hwnd,&r);FillRect(dc,&r,appBackground());
-        if(SendMessage(hwnd,BM_GETSTATE,0,0)&BST_PUSHED){auto brush=CreateSolidBrush(RGB(55,69,87));FillRect(dc,&r,brush);DeleteObject(brush);}
+        if((SendMessage(hwnd,BM_GETSTATE,0,0)&BST_PUSHED)||GetPropW(hwnd,L"FIGCharts.ToggleOn")){auto brush=CreateSolidBrush(RGB(55,69,87));FillRect(dc,&r,brush);DeleteObject(brush);}
         auto module=GetModuleHandle(nullptr);auto res=FindResourceW(module,MAKEINTRESOURCEW(reinterpret_cast<UINT_PTR>(resource)),RT_RCDATA);
         if(res){auto loaded=LoadResource(module,res);auto stream=SHCreateMemStream(static_cast<const BYTE*>(LockResource(loaded)),SizeofResource(module,res));
             if(stream){{Gdiplus::Bitmap icon(stream);Gdiplus::Graphics g(dc);Gdiplus::ColorMatrix tint{};tint.m[3][3]=1;tint.m[4][4]=1;auto color=appTextColor();tint.m[4][0]=GetRValue(color)/255.f;tint.m[4][1]=GetGValue(color)/255.f;tint.m[4][2]=GetBValue(color)/255.f;Gdiplus::ImageAttributes attr;attr.SetColorMatrix(&tint);g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);g.DrawImage(&icon,Gdiplus::Rect((r.right-20)/2,(r.bottom-20)/2,20,20),0,0,icon.GetWidth(),icon.GetHeight(),Gdiplus::UnitPixel,&attr);}stream->Release();}}
@@ -162,9 +180,9 @@ std::wstring financialNumber(double value,int decimals=2,bool accounting=false){
     for(int i=static_cast<int>(end)-3;i>0;i-=3)text.insert(i,1,L',');
     if(value<0 && std::abs(value)>=0.5*std::pow(10.0,-decimals))text=accounting?L"("+text+L")":L"-"+text;return text;
 }
-double panelFontSizes[3]{9,9,9};
-bool panelFontBold[3]{};
-HFONT panelFonts[3]{};
+double panelFontSizes[4]{9,9,9,9};
+bool panelFontBold[4]{};
+HFONT panelFonts[4]{};
 void applyPanelFont(HWND parent,int kind){
     if(!parent)return;auto dc=GetDC(parent);int height=-static_cast<int>(std::lround(panelFontSizes[kind]*GetDeviceCaps(dc,LOGPIXELSY)/72));ReleaseDC(parent,dc);
     auto next=CreateFontW(height,0,0,0,panelFontBold[kind]?FW_BOLD:FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");if(!next)return;
@@ -248,3 +266,5 @@ void paintMenuRemainder(HWND hwnd) {
     if(edge.bottom>edge.top) {auto brush=CreateSolidBrush(RGB(35,43,54));FillRect(dc,&edge,brush);DeleteObject(brush);}
     ReleaseDC(hwnd,dc);
 }
+
+

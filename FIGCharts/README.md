@@ -7,6 +7,17 @@ Native Windows C++ financial chart viewer using the sibling FIGSignalCpp ChartDi
 Open `FIGCharts.slnx` in Visual Studio 2026 with Desktop development with C++ installed. Build **Release / x64** and start FIGCharts. The executable is `bin/x64/Release/FIGCharts.exe`; the build copies `chartdir70.dll` beside it. The project uses toolset v145, matching FIGSignalCpp. Override the MSBuild `ChartDirectorDir` property to use another ChartDirector installation.
 
 Or run `Build.ps1`, then `bin/x64/Release/FIGCharts.exe`.
+Run `powershell -NoProfile -File .\Build-Deploy.ps1` from this directory to build
+Release, copy the EXE and ChartDirector DLL to `C:\Roots\Enigma`, package with
+`FIGCharts.evb` using Enigma's console tool, and install the boxed file as
+`C:\Roots\Backtesting\FIGCharts.exe`. The package must pass `--self-test` first.
+The old executable is renamed for rollback and deleted when released. If Windows
+also blocks renaming it, a hidden worker installs the staged update after the
+chart exits. Running charts are never terminated. Do not run another deployment
+while one is pending. If a reboot interrupts the worker, remove the leftover
+`FIGCharts.deploy-*.exe` and rerun; unused `FIGCharts.retired-*.exe` files may also
+be deleted after the old chart exits. Override locations with `-EnigmaDirectory`,
+`-DestinationDirectory`, or `-EnigmaConsole`.
 
 ## Load a backtest
 
@@ -16,7 +27,7 @@ The backtest's `results.csv`, candidate `*-trades.csv`, and `*-monthly.csv` are 
 
 - OHLC bars are the default. Use **Chart type** to switch between OHLC, candlesticks and a close-price line. **Show volume** toggles the volume bars.
 - Move over the price chart or a study panel for a crosshair: the vertical line follows the same bar across panels, and the horizontal line shows the active panel's axis value. Time labels use the selected display zone, with a UTC offset in the crosshair and legend. Drag scrolling remains available.
-- **Go to...** opens a date/time picker in the selected display zone and centers the requested bar where possible. Times in gaps select the next available bar; times outside the loaded report range show an explanation.
+- **Go to...** opens a date/time picker in the selected display zone and centers the requested bar where possible. Times in gaps select the next available bar; times after the loaded history go to the last bar. Times before the loaded history show an explanation.
 - The separate, resizable **Legend** window shows OHLC, visible volume and plotted study values for the hovered bar, or the last visible bar when the pointer leaves the chart. Missing values display as `--`. Close it to hide it; the **Legend** button reopens it.
 - Built-in price indicators have been removed; studies come directly from the report.
 - Select an available study, then click **Add overlay** or **Add text** to add it permanently to the legend. Selection alone never adds a study; both buttons are disabled until a study is selected. Adding another study retains all previous entries; adding the same study twice does not duplicate it. There is no four-study limit.
@@ -24,6 +35,8 @@ The backtest's `results.csv`, candidate `*-trades.csv`, and `*-monthly.csv` are 
 - Edit studies directly in their legend rows: **Display** has a Text checkbox (checked = text, unchecked = price overlay), **Color** opens a color picker, **Line** offers solid/dashed/dotted/dash-dot, and **Thickness** offers 1–6 pt. Click a line or thickness cell to open its dropdown. Settings apply to overlays and the inspection panel. The trash icon deletes that row.
 - Added studies and styles are saved by exact study name in `%LOCALAPPDATA%/FIGCharts/studies.txt` and restored when another report has matching names or the app restarts. Studies absent from a report remain saved for future reports. The inspected panel is not restored automatically. Multiple running instances share these preferences; the last saved settings win.
 - Drag left or right within the price chart or a study panel to pan through history. Drag right to see earlier bars, or left to see later bars. Zoom changes the number of visible bars; the horizontal scrollbar also moves through history. **Latest** jumps to the end.
+- **Ctrl+G** opens the date/time navigation dialog.
+- Double-click a study line on the price chart or in the lower panel to open **Line properties**. Edit enabled state, overlay display, color, line style, thickness, study type, and decimal precision, then select **Apply**. **Cancel**, Escape, and the window close button discard unapplied edits.
 - **Export PNG** saves the current chart and selected studies.
 
 CSV headers are case-sensitive: `RawTime,Open,High,Low,Close` are required; `Volume` is optional. `RawTime` is Unix seconds, strictly ascending, for one dataset. `Id` and `DataSetId` are metadata. Extra columns containing numeric values become studies. Blank study fields remain gaps; text columns and entirely empty columns are omitted. UTF-8 BOM, quoted fields, embedded commas/newlines and escaped quotes are supported. Invalid OHLC, invalid numbers, duplicate timestamps and malformed rows are rejected with an error. Loading is synchronous; large files can temporarily pause the interface. Rendering reads only visible bars and uses exported study values without recalculating indicators.
@@ -42,6 +55,10 @@ CSV headers are case-sensitive: `RawTime,Open,High,Low,Close` are required; `Vol
 ChartDirector remains a separately licensed dependency. Its current license/evaluation behavior is preserved; no key is embedded by FIGCharts.
 
 ## FIGSignalCpp binary reports
+
+FIGCharts also reads lossless **FIGDATA v3** exports from FIGSignalBacktest, while retaining v1/v2 support. V3 uses independently encoded blocks for constant, repeated, integer and changing numeric values, plus unchanged JSON dictionaries and validity masks. See [FIGDATA_V3_FORMAT.txt](FIGDATA_V3_FORMAT.txt) for the complete wire format, reader implementation instructions, validation rules and deployment commands. No new compression DLL is required.
+
+`FIGCharts.exe --compare-figdata legacy.figdata compact.figdata report.txt` validates both files through the production reader, compares numeric bits and structured data, and records load timings. The backtest writer defaults to v3; use `--figdata-version 2` when an older chart executable must read new exports.
 
 Open `.figdata`, `.raw`, or `.bin` files written by FIGSignalCpp's `fig::figdata::Writer` (version 1). Files with the `FIGDATA` signature are also detected regardless of extension. CSV support remains available in the file dialog and command-line render mode.
 
@@ -122,8 +139,44 @@ After loading a database chart, use **View > Live Mode** or the labeled toolbar 
 
 **File > Workspace > Open Workspace** and the arrow beside the Open Workspace toolbar button offer Browse plus the 10 most recently opened/saved workspaces. The newest is first; duplicate paths are moved to the top. The list is stored as `RecentWorkspaces` (REG_MULTI_SZ) under `HKEY_CURRENT_USER\Software\FIGCharts`.
 
-**Settings > Live Mode** stores the polling interval (whole seconds, 1�86400, default 1) and **Extend Prices and Studies** (default false). The latter is reserved for future use and has no effect yet. Apply settings changes an active polling timer immediately. Poll completion is checked separately so a long polling interval does not delay displaying a completed request.
+**Settings > Live Mode** controls the polling interval (1 to 86400 seconds, default 1). Use **View > Projected prices and studies** on a database chart to select Off (default), Repeat last bar, Continue MA slope, Random fluctuation, or Reverse trend. The shaded future bars and their study values come from FIGMarketLive. FIGMarketLive settings `ProjectionBars` (10–15, default 12) and `ProjectionMaPeriod` (default 6) control generation. Projection timestamps follow the collection interval in UTC. Each scenario carries forward the last observed volume.
 
 Live updates preserve the crosshair's source bar and retain cached study/financial legend values when that bar predates the updated range. Tables are refreshed when the inspected bar changes or is revised, without clearing/repopulating financial rows each poll. The right price scale shows a box for the latest loaded bar's close, independent of the crosshair and overview grouping. If that price is outside the displayed vertical range, the box sits at the nearest edge and still shows the actual close.
 
 Database Settings lists available 64-bit user/system ODBC DSNs (Refresh rescans), with separate Database, Username and Password fields. DSN defaults to `FIGAutoTrader`; choose another configured DSN if needed. A database such as `FIGMarketLive` is separate from the DSN name. The connection string is constructed automatically and special characters are escaped. The preview masks the password. Leave Database blank to keep the DSN's default. Test connection uses the draft settings; Apply stores them. Existing connection strings are preserved until a connection field is edited. Opening Settings or other non-navigation commands preserves the chart's overscroll buffer during live updates.
+
+### Study Properties and chart inspection
+
+Use **View > Study Properties** or the toolbar toggle immediately after Signal
+Report. The modeless dialog uses the selected theme. Workspaces retain its enabled
+state, normal position/size, font size/bold, and inspector visibility. New and older
+workspaces default to disabled. Use **Study Selection** in Study Properties to filter JSON study names and add
+them as tabs. Switch tabs to inspect the highlighted bar; click a tab's **x** to
+remove it. JSON studies are excluded from Studies Legend. Workspaces save the
+tabs and active selection; older JSON legend entries migrate into tabs. The clipboard icon beside the font controls toggles
+the property tree and raw JSON; unsupported schemas always show these inspectors.
+
+Right-click the chart and toggle **Lock Time Marker Line** to pin inspection to
+that bar. The solid amber marker stays at that timestamp while the crosshair moves;
+Studies Legend, Financial Legend, and Study Properties continue showing the locked
+bar. Toggle it again to resume following the cursor. The lock starts off for new workspaces and resets when opening a dataset.
+Saved workspaces restore the lock and its exact bar timestamp.
+
+The increase/decrease thickness icons immediately before Background Rules change
+price strokes in one-point increments, bounded to **1–6 pt**, for OHLC, candles,
+and close lines. Workspaces retain the thickness. Live Mode retains its graphical
+toggle without ON/OFF text.
+
+
+
+Price strokes automatically become thinner as visible bars become crowded, based
+on plot width and rendered bar count. Zooming in restores the chosen thickness;
+the toolbar preference and saved workspace thickness remain unchanged.
+
+
+Study Properties uses the `add.png` icon (tooltip: **Study Selection**) to the
+left of its inspector toggle. Hover inspection stays on the last chart bar when
+the pointer leaves the plot; an explicit time lock still takes precedence.
+Live Mode's toolbar label and switch are hidden for file sources. During startup,
+workspace dialogs are initialized without being shown, then revealed only in
+their saved final state. An explicit startup file bypasses last-workspace restore.

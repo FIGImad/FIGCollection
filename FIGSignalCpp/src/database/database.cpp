@@ -342,16 +342,15 @@ std::size_t MainRepository::for_each_price(int data_set_id,
                                            const std::function<void(const PriceBar&)>& consume,
                                            int maximum) const
 {
+    if (price_reader) return price_reader(data_set_id, consume, maximum);
     if (data_set_id <= 0 || maximum < 0 || !consume)
         throw std::invalid_argument("Expected a positive dataset ID, nonnegative maximum, and price consumer");
     OdbcConnection connection(connection_string_);
     // Explicit catalog supports connections whose default database is master.
     // Explicit columns match the supplied PriceData schema; no stored procedure is required.
-    OdbcStatement query(connection.handle(),
-                        maximum ? "SELECT TOP (?) Id,DataSetId,RawTime,[Open],High,Low,[Close],Volume "
-                                  "FROM FIGAutoTrader.dbo.PriceData WHERE DataSetId=? ORDER BY RawTime ASC"
-                                : "SELECT Id,DataSetId,RawTime,[Open],High,Low,[Close],Volume "
-                                  "FROM FIGAutoTrader.dbo.PriceData WHERE DataSetId=? ORDER BY RawTime ASC");
+    const std::string table = use_default_catalog_ ? "dbo.PriceData" : "FIGAutoTrader.dbo.PriceData";
+    OdbcStatement query(connection.handle(), std::string(maximum ? "SELECT TOP (?) " : "SELECT ") +
+        "Id,DataSetId,RawTime,[Open],High,Low,[Close],Volume FROM " + table + " WHERE DataSetId=? ORDER BY RawTime ASC");
     if (maximum)
         query.bind(1, maximum);
     query.bind(maximum ? 2 : 1, data_set_id);

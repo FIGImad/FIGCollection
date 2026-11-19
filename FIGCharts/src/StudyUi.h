@@ -20,7 +20,7 @@ std::filesystem::path settingsPath() {
 }
 void writeSettingsStream(std::ostream& out) { out << "FIGChartsStudies 2\n";
       for (const auto& [name, e] : savedStudies) out << "STUDY " << std::quoted(name) << ' ' << e.overlay << ' ' << e.color << ' ' << e.pattern << ' ' << e.width << ' ' << e.type << ' ' << e.enabled << ' ' << e.decimals << ' ' << e.order << '\n';
-      out << std::setprecision(17) << "FINANCIAL " << std::quoted(financialConfig.study) << ' ' << financialConfig.aum << ' ' << financialConfig.multiplier << ' ' << financialConfig.commission << ' ' << financialConfig.quantity << ' ' << financialConfig.allocation << ' ' << financialConfig.reinvest << ' ' << financialConfig.showWinLoss << '\n';
+      out << std::setprecision(17) << "FINANCIAL " << std::quoted(financialConfig.study) << ' ' << financialConfig.aum << ' ' << financialConfig.multiplier << ' ' << financialConfig.commission << ' ' << financialConfig.quantity << ' ' << financialConfig.allocation << ' ' << financialConfig.reinvest << ' ' << financialConfig.showWinLoss << ' ' << financialConfig.excludeUnchecked << '\n';
       for(const auto& [side,style]:financialConfig.sides) out << "SIDE " << side << ' ' << style.color << ' ' << style.show << '\n';
       for(const auto& rule:backgroundRules) {out << "BACKGROUND " << std::quoted(rule.name) << ' ' << rule.enabled << ' ' << rule.color << ' ';writeBackgroundNode(out,rule.root);out << '\n';}
       out.flush(); if (!out) throw std::runtime_error("Could not save study settings");
@@ -38,7 +38,7 @@ void readSettingsStream(std::istream& in) { std::string signature; int version;
         if(version==1) tag="STUDY"; else row>>tag;
         if(tag=="STUDY") {
             if(!(row>>std::quoted(name)>>e.overlay>>e.color>>e.pattern>>e.width) || e.color<0 || e.color>0xffffff || e.pattern<0 || e.pattern>3 || e.width<1 || e.width>6) throw std::runtime_error("Invalid study settings entry.");
-            row>>std::ws;if(!row.eof() && (!(row>>e.type)||e.type<0||e.type>2))throw std::runtime_error("Invalid study type.");
+            row>>std::ws;if(!row.eof() && (!(row>>e.type)||e.type<0||e.type>channelType))throw std::runtime_error("Invalid study type.");
             if(!row.eof()){row>>std::ws;if(!row.eof() && !(row>>e.enabled))throw std::runtime_error("Invalid study enabled setting.");}
             if(!row.eof()){row>>std::ws;if(!row.eof() && (!(row>>e.decimals)||e.decimals<0||e.decimals>10))throw std::runtime_error("Decimal places must be between 0 and 10.");}
             row>>std::ws;if(!row.eof() && (!(row>>e.order)||e.order<0))throw std::runtime_error("Invalid study order.");
@@ -46,6 +46,7 @@ void readSettingsStream(std::istream& in) { std::string signature; int version;
         } else if(tag=="FINANCIAL") {
             if(!(row>>std::quoted(config.study)>>config.aum>>config.multiplier>>config.commission>>config.quantity>>config.allocation>>config.reinvest)) throw std::runtime_error("Invalid financial settings settings.");
             row >> std::ws; if(!row.eof() && !(row >> config.showWinLoss)) throw std::runtime_error("Invalid W/L visibility setting.");
+            if(!row.eof()){row >> std::ws;if(!row.eof() && !(row >> config.excludeUnchecked))throw std::runtime_error("Invalid SIDE exclusion setting.");}
             validateFinancial(config);
         } else if(tag=="SIDE") {
             double side;SideAppearance style;
@@ -66,5 +67,7 @@ void saveStudies() {
     catch (const std::exception&) { SetWindowTextW(statusLabel, L"Study changes applied; settings could not be saved."); }
 }
 
+#include "DetailsPanel.h"
 #include "LegendGrid.h"
+
 

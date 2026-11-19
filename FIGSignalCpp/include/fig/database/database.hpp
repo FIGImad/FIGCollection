@@ -66,9 +66,11 @@ class OdbcStatement final
 class MainRepository final
 {
   public:
-    explicit MainRepository(std::string connection_string) : connection_string_(std::move(connection_string))
+    explicit MainRepository(std::string connection_string, bool use_default_catalog = false)
+        : connection_string_(std::move(connection_string)), use_default_catalog_(use_default_catalog)
     {
     }
+    std::function<size_t(int, const std::function<void(const PriceBar&)>&, int)> price_reader;
     [[nodiscard]] std::vector<StudyCollectionConfig> study_collections() const;
     [[nodiscard]] std::optional<Ticker> ticker(int id) const;
     [[nodiscard]] std::optional<Interval> interval(std::string_view id) const;
@@ -85,5 +87,6 @@ class MainRepository final
 
   private:
     std::string connection_string_;
+    bool use_default_catalog_{};
 };
 } // namespace fig

@@ -7,6 +7,7 @@
 #include <memory>
 namespace figcharts {
 enum class ChartType { OHLC, Candle, Line };
+constexpr int channelType=3;
 struct StudyEntry {
     int index = -1;
     bool overlay = false;
@@ -21,9 +22,11 @@ struct ChartOptions {
     int activeStudy = -1;
     ChartType type = ChartType::OHLC;
     bool volume = false;
+    int priceWidth = 5; // points, bounded to 1..6 by UI and workspace reader
     bool autoScale=true, priceOnly=true, allowDragVertically=false;
     double scaleMin=0, scaleMax=1;
     double panExtra=0;
+    size_t firstProjected=SIZE_MAX;
     double latestClose=std::numeric_limits<double>::quiet_NaN();
     int signalStudy = -1;
     std::vector<ClosedSignal> signalLabels;
@@ -34,6 +37,13 @@ inline size_t displayStride(size_t count, int width) {
     size_t limit = static_cast<size_t>(std::max(300, width * 2));
     return std::max(size_t(1), (count + limit - 1) / limit);
 }
+inline int renderedPriceWidth(int requestedPoints,size_t bars,int plotWidth){
+    const int requestedPixels=std::max(1,(requestedPoints*4+1)/3);
+    // Leave half of each bar slot clear. At subpixel spacing use the thinnest
+    // supported stroke; never change the saved point-size preference.
+    double spacing=static_cast<double>(std::max(1,plotWidth))/std::max(size_t(1),bars);
+    return static_cast<int>(std::max(1.0,std::min(static_cast<double>(requestedPixels),std::floor(spacing*0.5))));
+}
 inline std::unique_ptr<FinanceChart> render(const CsvData& data, const ChartOptions& options, int width, int height, std::vector<XYChart*>* panelsOut = nullptr) {
     const size_t first = options.first, count = std::min(options.count, data.time.size() - first);
     size_t stride = displayStride(count, width);
@@ -42,7 +52,7 @@ inline std::unique_ptr<FinanceChart> render(const CsvData& data, const ChartOpti
         // Keep OHLC extrema and summed volume; studies use the last source value in each bucket.
         for (auto& entry : view.studies) {
             int original = entry.index; entry.index = static_cast<int>(compact.studies.size());
-            compact.studies.push_back({data.studies[original].name, {}});
+            compact.studies.push_back({data.studies[original].name, {}, data.studies[original].structured});
         }
         if(options.signalStudy >= 0) { view.signalStudy=static_cast<int>(compact.studies.size());compact.studies.push_back({data.studies[options.signalStudy].name,{}}); }
         for (size_t start = first; start < first + count; start += stride) {
@@ -53,8 +63,13 @@ inline std::unique_ptr<FinanceChart> render(const CsvData& data, const ChartOpti
             if(options.signalStudy >= 0) compact.studies[view.signalStudy].values.push_back(data.studies[options.signalStudy].values[last]);
             compact.time.push_back(data.time[last]); compact.open.push_back(data.open[start]); compact.high.push_back(hi);
             compact.low.push_back(lo); compact.close.push_back(data.close[last]); compact.volume.push_back(vol);
-            for (size_t j = 0; j < options.studies.size(); ++j) compact.studies[j].values.push_back(data.studies[options.studies[j].index].values[last]);
+            for (size_t j = 0; j < options.studies.size(); ++j) {
+                const auto& source = data.studies[options.studies[j].index];
+                compact.studies[j].values.push_back(source.values[last]);
+                if (!source.channelLower.empty()) compact.studies[j].channelLower.push_back(source.channelLower[last]);
+            }
         }
+        if(view.firstProjected!=SIZE_MAX)view.firstProjected=(view.firstProjected-first+stride-1)/stride;
         for(auto& mark:view.signalLabels) mark.bar=(mark.bar-first)/stride;
         view.panExtra/=stride;view.count = compact.time.size(); return render(compact, view, width, height, panelsOut);
     }
@@ -87,9 +102,11 @@ inline std::unique_ptr<FinanceChart> render(const CsvData& data, const ChartOpti
     // During overscroll we own the time-axis labels. Initialize without timestamps
     // so FinanceChart does not install automatic date labels on the first panel.
     chart->setData(options.panExtra!=0?DoubleArray():DoubleArray(times.data(), static_cast<int>(count)), array(data.high), array(data.low), array(data.open), array(data.close), array(data.volume), 0);
-    bool hasPanel = options.activeStudy >= 0 && options.activeStudy < static_cast<int>(options.studies.size()) && options.studies[options.activeStudy].enabled && !options.studies[options.activeStudy].overlay;
+    bool hasPanel = options.activeStudy >= 0 && options.activeStudy < static_cast<int>(options.studies.size()) && options.studies[options.activeStudy].enabled && !options.studies[options.activeStudy].overlay && !data.studies[options.studies[options.activeStudy].index].structured && data.studies[options.studies[options.activeStudy].index].channelLower.empty();
     int panelHeight = std::max(100, std::min(180, height / 4));
+
     auto main = panel(chart->addMainChart(std::max(140, height - 100 - (hasPanel ? panelHeight + 10 : 0))));
+    const int pricePixels=renderedPriceWidth(options.priceWidth,count,main->getPlotArea()->getWidth());
     for(size_t j=0;j<std::min(count,options.backgroundColors.size());) {
         size_t end=j+1;int color=options.backgroundColors[j];while(end<count && end<options.backgroundColors.size() && options.backgroundColors[end]==color) ++end;
         if(color>=0) main->xAxis()->addZone(static_cast<double>(j)-0.5,static_cast<double>(end)-0.5,color);j=end;
@@ -105,23 +122,35 @@ inline std::unique_ptr<FinanceChart> render(const CsvData& data, const ChartOpti
             std::vector<double> hi(count,Chart::NoValue),lo=hi,op=hi,cl=hi;
             for(size_t j:indices) {hi[j]=data.high[first+j];lo[j]=data.low[first+j];op[j]=data.open[first+j];cl[j]=data.close[first+j];}
             auto arr=[](const auto& v) {return DoubleArray(v.data(),static_cast<int>(v.size()));};
-            if(options.type==ChartType::Candle) {auto layer=main->addCandleStickLayer(arr(hi),arr(lo),arr(op),arr(cl),color,color,color);layer->setDataGap(0);}
-            else if(options.type==ChartType::OHLC) main->addHLOCLayer(arr(hi),arr(lo),arr(op),arr(cl),color)->setDataGap(0);
+            if(options.type==ChartType::Candle) {auto layer=main->addCandleStickLayer(arr(hi),arr(lo),arr(op),arr(cl),color,color,color);layer->setDataGap(0);layer->setLineWidth(pricePixels);}
+            else if(options.type==ChartType::OHLC) {auto layer=main->addHLOCLayer(arr(hi),arr(lo),arr(op),arr(cl),color);layer->setDataGap(0);layer->setLineWidth(pricePixels);}
             else {
                 // Color each close-to-close segment by its ending bar's signal.
                 std::vector<double> xs,ys;
                 for(size_t j:indices) if(j>0) { xs.insert(xs.end(),{static_cast<double>(j-1),static_cast<double>(j),static_cast<double>(j)});ys.insert(ys.end(),{data.close[first+j-1],data.close[first+j],Chart::NoValue}); }
-                auto layer=main->addLineLayer(arr(ys),color);layer->setXData(arr(xs));layer->setLineWidth(1);
+                auto layer=main->addLineLayer(arr(ys),color);layer->setXData(arr(xs));layer->setLineWidth(pricePixels);
             }
         }
     }
-    else if (options.type == ChartType::Candle) chart->addCandleStick(0x199477, 0xd65360);
-    else if (options.type == ChartType::Line) chart->addCloseLine(0x2768d7);
-    else chart->addHLOC(0x199477, 0xd65360);
+    else if (options.type == ChartType::Candle) chart->addCandleStick(0x199477, 0xd65360)->setLineWidth(pricePixels);
+    else if (options.type == ChartType::Line) chart->addCloseLine(0x2768d7)->setLineWidth(pricePixels);
+    else chart->addHLOC(0x199477, 0xd65360)->setLineWidth(pricePixels);
     if (options.volume) chart->addVolBars(55, 0x99d6c5, 0xefb4ba, 0xb8c2cf);
     for (size_t i = 0; i < options.studies.size(); ++i) {
         const auto& entry = options.studies[i];
-        if(!entry.enabled)continue;
+        if (entry.enabled && !data.studies[entry.index].channelLower.empty()) {
+            const auto& channel = data.studies[entry.index];
+            int patterns[]{0,Chart::DashLine,Chart::DotLine,Chart::DotDashLine};
+            int stroke=entry.pattern?main->dashLineColor(entry.color,patterns[entry.pattern]):entry.color;
+            auto upper=main->addLineLayer(array(channel.values),stroke);
+            auto lower=main->addLineLayer(array(channel.channelLower),stroke);
+            upper->setLineWidth((entry.width*4+1)/3);
+            lower->setLineWidth((entry.width*4+1)/3);
+            if(entry.type==channelType)
+                main->addInterLineLayer(upper->getLine(),lower->getLine(),0xb0000000 | entry.color);
+            continue;
+        }
+        if(!entry.enabled || data.studies[entry.index].structured)continue;
         if (!entry.overlay && static_cast<int>(i) != options.activeStudy) continue;
         const auto& study = data.studies.at(entry.index);
         auto target = entry.overlay ? main : panel(chart->addIndicator(panelHeight));
@@ -189,6 +218,17 @@ inline std::unique_ptr<FinanceChart> render(const CsvData& data, const ChartOpti
         auto box=main->addText(area->getLeftX()+area->getWidth()+2,y,price,"Arial Bold",9,0xffffff,Chart::Left);
         box->setBackground(0x197c68,0x197c68);box->setMargin(4,4,3,3);
     }
+    if(options.firstProjected>=first && options.firstProjected<first+count){
+        double boundary=static_cast<double>(options.firstProjected-first)-0.5;
+        for(auto p:renderedPanels){
+            p->xAxis()->addZone(boundary,static_cast<double>(count)-0.5,0x35465c);
+            p->xAxis()->addMark(boundary,0x8298ad);
+        }
+    }
     return chart;
 }
 }
+
+
+
+

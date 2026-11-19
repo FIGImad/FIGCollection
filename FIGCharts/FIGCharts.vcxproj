@@ -55,11 +55,16 @@
   <ItemGroup>
     <ClInclude Include="src\RecentWorkspaces.h" />
     <ClInclude Include="src\CsvData.h" />
+    <ClInclude Include="src\StructuredStudy.h" />
+    <ClInclude Include="src\DetailsPanel.h" />
+    <ClInclude Include="src\DetailsStudyTabs.h" />
     <ClInclude Include="src\DatabaseData.h" />
     <ClInclude Include="src\StudyValueCodec.h" />
     <ClInclude Include="src\StudyValueCodecTests.h" />
     <ClInclude Include="src\DemoOverlay.h" />
     <ClInclude Include="src\FigDataReader.h" />
+    <ClInclude Include="src\FigDataBlockCodec.h" />
+    <ClInclude Include="src\FigDataV3Tests.h" />
     <ClInclude Include="src\FigDataTests.h" />
     <ClInclude Include="src\ChartView.h" />
     <ClInclude Include="src\StudyUi.h" />
@@ -68,6 +73,7 @@
     <ClInclude Include="src\AppUi.h" />
     <ClInclude Include="src\SignalReport.h" />
     <ClInclude Include="src\GotoInput.h" />
+    <ClInclude Include="src\StudyLineDialog.h" />
     <ClInclude Include="src\Theme.h" />
     <ClInclude Include="src\LoadingUi.h" />
     <ClInclude Include="src\ThemedScrollbars.h" />
@@ -84,6 +90,10 @@
     <None Include="assets\FIG Logo.ico" />
     <None Include="assets\toolbar\bin.png" />
     <None Include="assets\toolbar\database.png" />
+    <None Include="assets\toolbar\study-details.png" />
+    <None Include="assets\toolbar\add.png" />
+    <None Include="assets\toolbar\thick-bar.png" />
+    <None Include="assets\toolbar\thin-bar.png" />
     <None Include="assets\toolbar\csv.png" />
     <None Include="assets\toolbar\goto-calendar.png" />
     <None Include="assets\toolbar\goto-end.png" />
@@ -100,4 +110,8 @@
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
+
+
+
+
 

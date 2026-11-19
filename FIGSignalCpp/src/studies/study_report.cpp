@@ -36,12 +36,12 @@ void write_header(std::ostream& output, const StudyBar& bar)
     for (const auto& [name, value] : bar.studies)
     {
         (void)value;
-        output << ',' << name;
+        output << ',' << std::quoted(name, '"', '"');
     }
     for (const auto& [name, value] : bar.text_studies)
     {
         (void)value;
-        output << ',' << name;
+        output << ',' << std::quoted(name, '"', '"');
     }
     output << '\n';
 }
@@ -141,7 +141,7 @@ void study_report_self_test()
     write_header(csv, result);
     write_row(csv, result);
     if (csv.str().find("Id,DataSetId,RawTime,Open,High,Low,Close,Volume,") != 0 ||
-        csv.str().find(",MA,") == std::string::npos)
+        csv.str().find(",\"MA\",") == std::string::npos)
         throw std::runtime_error("report CSV header test failed");
     (void)calculator.process(PriceBar{.raw_time = 2, .close = 2});
     result = calculator.process(PriceBar{.raw_time = 3, .close = 3});

@@ -33,7 +33,9 @@ public sealed class MarketLiveEngine
         await MarketLivePlugins.SyncAsync(settings.ConnectionString,plugins,ct);
         AttentionChanged?.Invoke(-3,plugins.Rows.Any(r=>r.Status!="Loaded"));
         foreach(var issue in plugins.Rows.Where(r=>r.Status!="Loaded"))Status?.Invoke($"Plugin {issue.Type} ({issue.Manifest}): {issue.Error}");
+        var projections=new StudyProjectionStore(studyConnection,settings.ProjectionBars,settings.ProjectionMaPeriod);
         await checkpoints.EnsureSchemaAsync(ct);
+        await projections.EnsureSchemaAsync(ct);
         await new StudyRegenerationStore(studyConnection).EnsureSchemaAsync(ct);
         await new PriceEventSetup(settings.ConnectionString).EnsureSchemaAsync(ct);
         using var changes=new StudyPriceChanges();
@@ -80,10 +82,14 @@ public sealed class MarketLiveEngine
                     Status?.Invoke($"Calculating {monitor.StudyCol.ColType}: {snapshot.Prices.Count:N0} bars");
                     var context=new StudyCollectionContext(monitor.StudyCol,monitor.Ticker,monitor.Interval,loggerFactory);
                     var prices=monitor.SourceInterval.Id==monitor.Interval.Id?snapshot.Prices:PriceBarAggregation.Build(snapshot.Prices,monitor.SourceInterval,monitor.Interval,ct);
+                    StudyColBase? calculated=null;
+                    byte[]? anchorStudies=null;
+                    void Completed(StudyColBase collection,byte[] studies){calculated=collection;anchorStudies=studies;}
                     if(prices.Count>settings.StudyBatchSize||(settings.CheckpointsEnabled&&prices.Count>settings.CheckpointEveryBars))
                     {
                         await new StudyRegenerationService(settings,loggerFactory).RegenerateMonitorAsync(monitor,registration,
-                            p=>Status?.Invoke($"StudyCol {p.StudyColId}: {p.Message}"),ct,snapshot,true,StudyPriceValidation.Full);
+                            p=>Status?.Invoke($"StudyCol {p.StudyColId}: {p.Message}"),ct,snapshot,true,StudyPriceValidation.Full,completed:Completed);
+                        await projections.PublishAsync(monitor,prices,()=>registration.Factory.Create(context),ct,calculated,anchorStudies);
                         published[monitor.StudyCol.Id]=(definition,snapshot.Fingerprint,false);AttentionChanged?.Invoke(monitor.StudyCol.Id,false);continue;
                     }
                     byte[] definitionHash=CheckpointReplay.DefinitionHash(definition);
@@ -91,11 +97,12 @@ public sealed class MarketLiveEngine
                     var processing=new StudyProcessingTiming();
                     var result=await CheckpointReplay.CalculateAsync(()=>registration.Factory.Create(context),prices,recovery,
                         (candidate,token)=>checkpoints.LoadAsync(monitor.StudyCol.Id,definitionHash,candidate,token),
-                        (window,token)=>checkpoints.LoadPricesAsync(monitor.StudyCol.Id,window,token),definitionHash,settings.CheckpointEveryBars,settings.CheckpointsEnabled,ct,processing);
+                        (window,token)=>checkpoints.LoadPricesAsync(monitor.StudyCol.Id,window,token),definitionHash,settings.CheckpointEveryBars,settings.CheckpointsEnabled,ct,processing,Completed);
                     loggerFactory.CreateLogger<MarketLiveEngine>().LogInformation("Study processing StudyCol {StudyColId}: {Processing}",monitor.StudyCol.Id,processing.ToString());
                     Status?.Invoke($"StudyCol {monitor.StudyCol.Id}: {result.Message}");
                     if (await store.PublishAsync(monitor,snapshot,result,ct))
                     {
+                        await projections.PublishAsync(monitor,prices,()=>registration.Factory.Create(context),ct,calculated,anchorStudies);
                         published[monitor.StudyCol.Id]=(definition,snapshot.Fingerprint,result.Warning is not null);
                         AttentionChanged?.Invoke(monitor.StudyCol.Id,result.Warning is not null);
                         Status?.Invoke($"Updated StudyCol {monitor.StudyCol.Id}: {result.Bars.Count:N0} bars, {result.Checkpoints.Count} checkpoints at {DateTimeOffset.Now:t}"+(result.Warning is null?"":". "+result.Warning));

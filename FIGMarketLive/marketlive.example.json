@@ -2,6 +2,7 @@
   "ConnectionString": "Server=localhost;Database=FIGMarketLive;Integrated Security=true;Encrypt=true",
   "PluginPath": "Plugins",
   "PollSeconds": 60,
+  "TickThrottleMilliseconds": 1000,
   "StudySqlTimeoutSeconds": 360,
   "StudyBatchSize": 1000,
   "CheckpointsEnabled": true,

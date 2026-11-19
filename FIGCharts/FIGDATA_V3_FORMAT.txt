@@ -1,0 +1,217 @@
+FIGDATA v3 — FIGCharts reader implementation instructions
+========================================================
+
+Purpose
+-------
+Add lossless block decoding to the existing FIGDATA reader. Continue reading
+v1 and v2 using their original uncompressed data paths. No compression library
+or plugin DLL changes are required. The .figdata extension and FIGDATA magic
+remain unchanged. Older readers must reject version 3 rather than guessing.
+
+Implementation in this checkout
+-------------------------------
+src/FigDataBlockCodec.h : Block layout and bounded lossless block decoder.
+src/FigDataReader.h     : v1/v2/v3 dispatch, block-index validation, cached block
+                         reads, integration with numeric and JSON columns.
+src/FigDataV3Tests.h    : codec/malformed-file tests and cross-file comparison.
+src/main.cpp           : invokes v3 self-tests; --compare-figdata test command.
+FIGCharts.vcxproj      : lists the new headers.
+
+The existing CsvData, StructuredStudy, chart rendering, study picker and
+details-panel data models do not change. Decompress into their existing
+double vectors and uint32 dictionary-code vectors. JSON dictionaries are
+still parsed once, and per-bar codes select the original dictionary entries.
+
+Wire conventions
+----------------
+All fields and raw values are LITTLE-ENDIAN. Structures are packed with no
+implicit alignment. Use memcpy/bit_cast into aligned storage, not unaligned
+pointer casts. Numeric values remain lossless IEEE-754 binary64. Preserve
+signed zero and every valid numeric bit. Null is separate from numeric zero.
+
+Header (128 bytes; same layout as v1/v2)
+---------------------------------------
+offset  bytes  field
+  0       8    magic = ASCII "FIGDATA" followed by NUL
+  8       4    version = 3
+ 12       4    headerBytes = 128
+ 16       8    rows (uint64; supported range 1..INT32_MAX)
+ 24       4    columns (uint32; positive)
+ 28       4    descriptorBytes = 128
+ 32       8    columnsOffset (absolute file offset)
+ 40       8    stringsOffset (absolute file offset)
+ 48       8    stringsBytes
+ 56       8    fileBytes (must equal physical file size)
+ 64       8    firstTimestamp (signed Unix seconds)
+ 72       8    lastTimestamp (signed Unix seconds)
+ 80       4    intervalSeconds
+ 84       4    flags = 0
+ 88      40    reserved, writer emits zero
+
+Require the magic for v3. A writer finalizes the header only after all blocks,
+indexes, masks, dictionaries and metadata have been written. Do not treat an
+unfinished file as a valid v3 file. Follow columnsOffset; do not assume the
+descriptor table starts at byte 128. The v3 writer places it after payloads.
+
+Column descriptor (128 bytes; same layout as v1/v2)
+--------------------------------------------------
+offset  bytes  field
+  0       8    nameOffset (relative to stringsOffset)
+  8       4    nameBytes (UTF-8 byte count)
+ 12       4    type
+ 16       8    titleOffset (relative to stringsOffset)
+ 24       4    titleBytes
+ 28       4    role
+ 32       8    dataOffset -> V3 BLOCK INDEX, not raw values
+ 40       8    dataBytes -> V3 INDEX BYTE COUNT, not decoded value bytes
+ 48       8    validityOffset (0 when every row is valid)
+ 56       8    validityBytes (0, or ceil(rows/8))
+ 64       8    dictionaryOffset (types 4 and 5)
+ 72       8    dictionaryBytes
+ 80       4    display
+ 84       4    colorARGB
+ 88       4    panelGroup
+ 92       4    flags = 0
+ 96      32    reserved, writer emits zero
+
+Types and decoded widths:
+  1: signed int64, 8 bytes
+  2: IEEE-754 binary64, 8 bytes
+  3: uint32/color, 4 bytes
+  4: uint32 text-dictionary index, 4 bytes
+  5: uint32 JSON-dictionary index, 4 bytes
+
+Roles remain: 1=time, 2=open, 3=high, 4=low, 5=close, 6=volume,
+7=study, 8=metadata, 9=price-bar color, 10=background color.
+Display/structured-panel behavior is unchanged from v2.
+
+Validity remains one bit per row, least-significant bit first within a byte:
+valid(row) = mask[row/8] & (1 << (row%8)). Missing mask means all valid.
+Type 4/5 dictionaries are unchanged:
+  uint32 entryCount
+  repeated entryCount times: uint32 utf8Bytes; byte[utf8Bytes] text
+Require exact consumption, valid UTF-8 and valid dictionary indexes for valid
+rows. Type 5 entries must parse as JSON objects/arrays under existing rules.
+JSON text, field ordering, number text and Unicode are not rewritten by v3.
+
+V3 block index
+--------------
+At dataOffset, read dataBytes/32 entries. dataBytes must be a positive multiple
+of 32; there cannot be more entries than rows.
+
+Each entry is exactly 32 bytes:
+offset  bytes  field
+  0       8    firstRow (uint64, zero-based within the column)
+  8       8    payloadOffset (absolute file offset; 0 only for codec 5)
+ 16       4    rowCount (uint32, 1..4096)
+ 20       4    storedBytes (uint32)
+ 24       4    encoding (uint32, 0..5 below)
+ 28       4    reserved = 0
+
+Entries must be ordered and contiguous: firstRow starts at 0, each entry starts
+at the previous entry's end, and the final end equals header.rows. Blocks need
+not align to multiples of 4096: late-appearing columns may have an initial
+all-null prefix followed by a shorter or differently aligned block.
+
+The decoded byte count is rowCount * decoded type width. storedBytes must not
+exceed that count. Check all offset/length arithmetic before reading. Non-null
+payloads have a positive length and an offset >= 128 within the file.
+Payloads from different columns are interleaved. Never infer the next payload
+offset by assuming that an entire column is contiguous.
+
+Unsigned varint
+---------------
+Encodings 2/3/4 use unsigned base-128 varints: each byte contributes its low
+7 bits, least-significant group first; bit 7 indicates another byte. Maximum
+10 bytes for uint64; the tenth byte must be 0 or 1 and cannot continue. Reject
+truncation, overflow and overlong/noncanonical representations (a final zero
+group after the first byte). A zero value is the single byte 0.
+
+Encodings
+---------
+0 RAW
+  Payload is exactly rowCount * width raw little-endian bytes. Copy unchanged.
+
+1 CONSTANT
+  Payload is exactly one raw word (width bytes). Repeat its BITS rowCount times.
+  Do not compare/normalize floating-point values while decoding.
+
+2 RUNS
+  Repeated pairs until rowCount words have been produced:
+      unsigned-varint runLength; raw little-endian word (width bytes)
+  runLength must be positive and cannot exceed the remaining decoded rows.
+  Repeat the word's bits. Consume the payload exactly; reject trailing data.
+
+3 XOR
+  First raw word (width bytes), followed by rowCount-1 unsigned varints.
+  For each subsequent row:
+      nextBits = previousBits XOR decodedVarint
+  Copy nextBits as the original raw word. For 4-byte types reject any result
+  with bits above bit 31. This is bitwise delta compression, not subtraction
+  of floating-point numbers. Require exact payload consumption.
+
+4 INTEGERS
+  rowCount ZigZag-encoded signed integers, each stored as an unsigned varint.
+      signedBits = (z >> 1) XOR (uint64(0) - (z & 1))
+      signedValue = bit_cast<int64>(signedBits)
+  Type 1: emit signedBits as the original int64 word.
+  Type 2: convert signedValue to double, then emit its IEEE-754 bits.
+  Types 3/4/5: require 0 <= signedValue <= UINT32_MAX; emit uint32.
+  The writer uses this encoding for doubles ONLY when integer conversion and
+  conversion back preserve every original bit. In particular -0.0 must not
+  become integer zero. Fractions and unsuitable large values use another codec.
+  Require exactly rowCount values and exact payload consumption.
+
+5 ALL NULL
+  storedBytes = 0; payloadOffset = 0; there is no payload.
+  Produce rowCount zero words as placeholders. A validity mask MUST exist and
+  MUST mark every row in this block invalid. Reject any valid row in a null
+  block. The renderer receives missing values, not numeric zero.
+
+Reader integration
+------------------
+1. Accept header versions 1, 2 and 3. Keep the legacy raw-data path for 1/2.
+2. For v3 validate the full index before using it, even for nonplotted columns.
+3. Implement readData(firstRow, count, destination) over the indexed blocks.
+   Locate the containing block, decode it into a reusable buffer of at most
+   4096 * 8 bytes, copy the requested range, and continue to the next block.
+   Cache the last decoded block so partial consecutive reads do not redo work.
+4. Use readData for BOTH numeric columns and text/JSON dictionary-code vectors.
+5. Apply the existing validity, finite-number, timestamp ordering, price-role,
+   OHLC consistency, dictionary-code and JSON validation checks after decoding.
+6. Preserve existing StructuredStudy dictionaries/codes/validity and normal
+   numeric CsvData vectors so UI/rendering code requires no format branching.
+
+Validation and build commands (PowerShell, FIGCollection checkout)
+----------------------------------------------------------------
+& .\FIGCharts\Build.ps1 -Configuration Release
+& .\FIGCharts\bin\x64\Release\FIGCharts.exe --self-test headless
+  (Use Start-Process -Wait -PassThru to inspect the Windows GUI executable's
+   exit code reliably; self-test success is exit code 0.)
+
+Cross-language equality check, using files generated by the C# writer:
+FIGCharts.exe --compare-figdata old-v2.figdata new-v3.figdata comparison.txt
+  Exit 0 and a PASS report means prices, numeric study bits, null values,
+  structured dictionaries and codes match through the production C++ reader.
+  The report records the load time of each file separately.
+
+Managed format tests and actual-file export benchmark:
+dotnet run --project FIGSignalBacktest.FormatTests -c Release -- OUTPUT_DIRECTORY [EXISTING_MT_FIGDATA]
+  Tests v2/v3 raw-word equality, metadata, nulls, signed zero, arbitrary doubles,
+  constants, signals, JSON and columns appearing after more than two blocks.
+  With an existing MT file, replays it through v2/v3 writers and records bytes
+  and writer time separately from study calculation/input reconstruction.
+
+Additional regression checks in --self-test:
+  v1/v2 compatibility; codecs 0..5; zero/oversized runs; malformed/truncated/
+  overflowing varints; unknown codecs/versions; invalid null blocks; gaps,
+  overlaps and oversized rows; out-of-file offsets; trailing/truncated data.
+
+Deployment
+----------
+Publish the updated FIGCharts together with the v3-writing FIGSignalBacktest.
+The existing FIGCharts packaging step still includes chartdir70.dll; no new
+codec DLL is needed. Existing v1/v2 files remain readable. Older chart builds
+cannot read v3. For an older chart build, the backtest CLI can explicitly use
+--figdata-version 2, which retains the previous v1/v2 writer behavior.
+Publishing the study plugin alone does not add v3 reader support to FIGCharts.

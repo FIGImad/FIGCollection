@@ -54,6 +54,14 @@ namespace FIG.Studies
         private readonly bool reuseParameters = !(AppContext.TryGetSwitch("FIG.Studies.DisableParameterReuse", out var disabled) && disabled);
         protected CircularBuffer<BaseParams> paramHist;
 
+        // Collections opt in explicitly; existing plugins keep their original history storage.
+        public void EnableCircularHistory()
+        {
+            var history = new CircularBuffer<BaseParams>(MAXBUFFER, useRingStorage: true);
+            for (int i = paramHist.Count - 1; i >= 0; i--) history.AddToFront(paramHist.Items[i]);
+            paramHist = history;
+        }
+
 
         public BaseStudy()
         {

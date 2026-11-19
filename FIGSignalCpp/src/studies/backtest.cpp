@@ -1,5 +1,7 @@
+#include <charconv>
 #include "fig/studies/backtest.hpp"
 #include "fig/studies/figdata.hpp"
+#include "fig/studies/fixed_output.hpp"
 #include "fig/prices/price_aggregator.hpp"
 #include "fig/prices/price_cache.hpp"
 #include "fig/studies/collection_plugin.hpp"
@@ -49,7 +51,7 @@ std::string month_text(int id)
 }
 std::ofstream file(const std::filesystem::path& path)
 {
-    std::ofstream out(path);
+    std::ofstream out(path, std::ios::binary);
     if (!out)
         throw std::runtime_error("Cannot create backtest output: " + path.string());
     out.exceptions(std::ios::failbit | std::ios::badbit);
@@ -291,7 +293,7 @@ void validate(const BacktestOptions& o)
         throw std::invalid_argument("Price cache mode must be off, use, or refresh");
     if (o.price_cache_mode != "off" && (o.price_cache_directory.empty() || o.price_cache_source.empty()))
         throw std::invalid_argument("Caching requires a cache directory and source identity");
-    if (o.dataset <= 0 || o.interval_minutes < 1 || o.interval_minutes > std::numeric_limits<int>::max() / 60 ||
+    if ((o.prices_csv.empty() && o.dataset <= 0) || o.interval_minutes < 1 || o.interval_minutes > std::numeric_limits<int>::max() / 60 ||
         o.maximum_source_rows < 0 || o.quantity < 0 || o.jobs < 1 || o.jobs > 64)
         throw std::invalid_argument("Invalid dataset/interval/maximum/quantity/jobs for backtest");
     if (!std::isfinite(o.capital) || o.capital <= 0 || !std::isfinite(o.multiplier) || o.multiplier <= 0 ||
@@ -332,7 +334,7 @@ void run_backtest_batch(const MainRepository& repository, const BacktestOptions&
     }
     // Never mix reports from different batches or overwrite an earlier optimization.
     if (o.output_directory.empty() ||
-        (std::filesystem::exists(o.output_directory) && !std::filesystem::is_empty(o.output_directory)))
+        (!o.fixed_output && std::filesystem::exists(o.output_directory) && !std::filesystem::is_empty(o.output_directory)))
         throw std::invalid_argument("Choose a new or empty backtest output directory");
     std::vector<PriceBar> bars;
     const auto end = o.end_date.empty() ? std::numeric_limits<std::int64_t>::max() : date_time(o.end_date);
@@ -347,7 +349,7 @@ void run_backtest_batch(const MainRepository& repository, const BacktestOptions&
             bars.push_back(*completed);
     };
     std::size_t source_count{};
-    std::string cache_status = "off";
+    std::string cache_status = o.prices_csv.empty() ? "off" : "csv";
     std::filesystem::path used_cache;
     const auto finish_aggregation = [&]()
     {
@@ -431,13 +433,16 @@ void run_backtest_batch(const MainRepository& repository, const BacktestOptions&
         std::cout << "Warning: no training-period bars; training ranks will be tied. Adjust dates before selecting "
                      "parameters."
                   << std::endl;
+    if (o.fixed_output) clear_fixed_output(o.output_directory, {o.parameters_directory,plugin.path(),o.price_cache_directory,o.prices_csv});
     std::filesystem::create_directories(o.output_directory);
     {
         auto manifest = file(o.output_directory / "batch-settings.txt");
+        manifest << "PriceSource=" << (o.prices_csv.empty() ? "database" : "csv") << '\n';
+        if (!o.prices_csv.empty()) manifest << "PricesCsv=" << std::filesystem::absolute(o.prices_csv).lexically_normal().string() << '\n';
         manifest
             << "Collection=" << o.collection << "\nCollectionDLL=" << plugin.path().string() << "\nSignal=" << o.signal
-            << "\nDataset=" << o.dataset << "\nIntervalMinutes=" << o.interval_minutes
-            << "\nInitialCapital=" << o.capital << "\nContracts=" << o.quantity << "\nMultiplier=" << o.multiplier
+            << "\nDataset=" << first->data_set_id << "\nIntervalMinutes=" << o.interval_minutes
+            << "\nFigDataVersion=" << o.chart_version << "\nInitialCapital=" << o.capital << "\nContracts=" << o.quantity << "\nMultiplier=" << o.multiplier
             << "\nSizingMode=" << (o.quantity == 0 ? "efs-aum-hlc3" : "fixed") << "\nQuantityPct=" << o.quantity_pct
             << "\nReinvestAUM=0"
             << "\nCommissionPerContractPerSide=" << o.commission << "\nSlippagePointsPerSide=" << o.slippage_points
@@ -455,9 +460,25 @@ void run_backtest_batch(const MainRepository& repository, const BacktestOptions&
                "snapshot\n";
         auto input = file(o.output_directory / "prices.csv");
         input << "Id,DataSetId,RawTime,Open,High,Low,Close,Volume\n";
-        for (const auto& p : bars)
-            input << p.id << ',' << p.data_set_id << ',' << p.raw_time << ',' << p.open << ',' << p.high << ',' << p.low
-                  << ',' << p.close << ',' << p.volume << '\n';
+        // Format one row per write using the same general/max_digits10 representation as the reports.
+        for (const auto& p : bars) {
+            char row[256];
+            char* next = row;
+            auto field = [&](auto value, char separator) {
+                std::to_chars_result parsed;
+                if constexpr (std::is_floating_point_v<decltype(value)>)
+                    parsed = std::to_chars(next, std::end(row)-1, value, std::chars_format::general,
+                                           std::numeric_limits<Decimal>::max_digits10);
+                else
+                    parsed = std::to_chars(next, std::end(row)-1, value);
+                if (parsed.ec != std::errc{}) throw std::runtime_error("Price CSV row exceeds buffer");
+                next = parsed.ptr;
+                *next++ = separator;
+            };
+            field(p.id, ','); field(p.data_set_id, ','); field(p.raw_time, ',');
+            field(p.open, ','); field(p.high, ','); field(p.low, ','); field(p.close, ','); field(p.volume, '\n');
+            input.write(row, next-row);
+        }
         auto mapping = file(o.output_directory / "candidate-files.csv");
         mapping << "RunId,InputParameterFile\n";
         for (std::size_t n = 0; n < paths.size(); ++n)
@@ -492,22 +513,30 @@ void run_backtest_batch(const MainRepository& repository, const BacktestOptions&
                         std::ofstream chart_file(o.output_directory / (candidate.id + "-chart.figdata"), std::ios::binary);
                         chart_file.exceptions(std::ios::failbit | std::ios::badbit);
                         figdata::Writer chart(chart_file, bars.size() - first_index,
-                                              static_cast<uint32_t>(o.interval_minutes * 60), o.collection);
+                                              static_cast<uint32_t>(o.interval_minutes * 60), o.collection, o.chart_version,
+                                              [&](const std::string& column) { return plugin.is_json_column(o.collection,column); });
+                        auto* stream = dynamic_cast<StreamingStudyCollection*>(collection.get());
+                        StudyBar owned;
+                        bool signal_seen = false;
                         for (std::size_t n = 0; n < bars.size(); ++n)
                         {
                             if (failed)
                                 return;
-                            const auto study = collection->process(bars[n]);
+                            const auto& study = stream ? stream->process_view(bars[n]) : (owned = collection->process(bars[n]));
+                            auto found = study.studies.find(o.signal);
+                            bool available = found != study.studies.end() && found->second.has_value();
+                            signal_seen |= available;
                             if (n < first_index)
                                 continue;
                             chart.write(study);
-                            const auto signal = study.studies.find(o.signal);
-                            if (signal == study.studies.end())
+                            
+                            if (!available && (signal_seen || study.text_studies.contains(o.signal)))
                                 throw std::runtime_error("Collection does not provide the selected position signal: " +
                                                          o.signal);
-                            ledger.process(bars[n], signal->second,
+                            ledger.process(bars[n], available ? found->second : std::optional<Decimal>(0),
                                            n + 1 == bars.size());
                         }
+                        if (!signal_seen) throw std::runtime_error("Collection never provided signal: " + o.signal);
                         chart.finish();
                         chart_file.close(); // Surface disk/write failures before marking the run complete.
                         results[index] = save(candidate, ledger, o.output_directory);

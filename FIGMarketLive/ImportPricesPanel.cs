@@ -40,6 +40,7 @@ internal sealed class ImportPricesPanel : UserControl
         layout.Controls.Add(new Label{AutoSize=true,MaximumSize=new(820,0),Text="Times are converted to UTC. Local timezone is selected by default. Ambiguous/nonexistent daylight-saving times are rejected. Files are sorted oldest first; interval detection uses the smallest spacing, allowing multiples for gaps."});
         var inspect=new Button{Text="Read file / preview import",AutoSize=true};inspect.Click+=async(_,_)=>await run(PreviewAsync);
         import.Click+=async(_,_)=>await run(ImportAsync);
+        
         layout.Controls.Add(Row(inspect,import));layout.Controls.Add(preview);Controls.Add(layout);
         ticker.SelectedIndexChanged+=(_,_)=>InvalidatePreview();zone.SelectedIndexChanged+=(_,_)=>InvalidatePreview();
     }
@@ -68,26 +69,27 @@ internal sealed class ImportPricesPanel : UserControl
         var prices=await Task.Run(()=>ESignalImportService.ReadFile(source,timezone,ct),ct);
         var candidate=await Task.Run(()=>new ESignalImportService(plannedConnection).PreviewAsync(selected.Id,prices,ct,selectedDataSet?.IntervalId),ct);
         if(selectedDataSet is {} target&&candidate.DataSetId!=target.DataSetId)throw new InvalidDataException("Selected dataset changed. Close and reopen the import dialog.");
-        plan=candidate;
-        preview.Text=Describe(plan);import.Enabled=plan.Action!=PriceImportAction.NoChange;
+        ShowPreview(candidate);
     }
 
+    internal void ShowPreview(PriceImportPlan candidate)
+    {
+        plan=candidate with {Action=candidate.State.Count==0?PriceImportAction.Insert:PriceImportAction.Upsert};
+        preview.Text=Describe(plan);
+        import.Enabled=true;
+    }
     internal static string Describe(PriceImportPlan p)
     {
         string Utc(long? raw)=>raw is null?"none":DateTimeOffset.FromUnixTimeSeconds(raw.Value).ToString("yyyy-MM-dd HH:mm:ss 'UTC'");
-        string action=p.Action switch
-        {
-            PriceImportAction.Replace=>$"REPLACE: delete all {p.State.Count:N0} existing PriceData bars for this dataset and import the entire file.",
-            PriceImportAction.Upsert=>"UPDATE/INSERT: refresh matching file timestamps and insert missing bars. Prices outside the file are kept.",
-            PriceImportAction.Insert=>"INSERT: import the entire file into an empty dataset.",
-            _=>"NO CHANGE: file does not extend existing coverage; import will not run."
-        };
+        string action=p.State.Count==0
+            ?"INSERT: import the entire file into an empty dataset."
+            :"UPDATE/INSERT: refresh matching file timestamps and insert missing bars. Prices outside the file are kept.";
         return $"Ticker: {p.Symbol} (ID {p.TickerId})\r\nDetected interval: {p.IntervalName} ({p.File.IntervalSeconds} seconds)\r\n"+
             (p.DataSetId is null?"No dataset exists: your approval is required to create it.\r\n":$"DataSet: {p.DataSetId}\r\n")+
             $"File: {p.File.Rows.Count:N0} bars, {Utc(p.File.Rows[0].RawTime)} through {Utc(p.File.Rows[^1].RawTime)}\r\n"+
             $"Existing: {p.State.Count:N0} bars, {Utc(p.State.First)} through {Utc(p.State.Last)}\r\n\r\n{action}\r\n\r\n"+
             (p.File.HasVolume?"":"WARNING: Vol/Volume is missing. Volume will not be imported; imported rows will have Volume = 0, including refreshed existing bars.\r\n\r\n")+
-            "Interval inference cannot distinguish missing bars from a larger export interval. Verify the detected interval before importing.\r\nExisting StudyHistory outputs are kept; restart Live Studies to recalculate. Replacing prices with shorter coverage may require a separate study-history rebuild.";
+            "Interval inference cannot distinguish missing bars from a larger export interval. Verify the detected interval before importing.\r\nChanged prices clear each affected collection from ten study bars before the first changed bar onward. Restart Live Studies to regenerate these bars.";
     }
 
     private async Task ImportAsync(CancellationToken ct)

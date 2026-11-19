@@ -43,8 +43,7 @@ public sealed class ESignalImportService(string connectionString)
     public static PriceImportAction Decide(ImportPriceState state,long first,long last)
     {
         if(state.Count==0)return PriceImportAction.Insert;
-        if(first<state.First!.Value)return PriceImportAction.Replace;
-        return last>state.Last!.Value?PriceImportAction.Upsert:PriceImportAction.NoChange;
+        return PriceImportAction.Upsert;
     }
 
     public async Task<PriceImportPlan> PreviewAsync(int tickerId,ESignalPrices file,CancellationToken ct,string? requiredIntervalId=null)
@@ -70,7 +69,7 @@ public sealed class ESignalImportService(string connectionString)
 
     public async Task<int> ImportConfirmedAsync(PriceImportPlan plan,bool approveCreate,CancellationToken ct)
     {
-        if(plan.Action==PriceImportAction.NoChange)throw new InvalidOperationException("File does not extend the existing price range; no import is needed.");
+
         if(plan.DataSetId is null&&!approveCreate)throw new InvalidOperationException("Dataset creation was not approved. Import cancelled.");
         await new PriceEventSetup(connectionString).EnsureSchemaAsync(ct);
         await using var c=new SqlConnection(connectionString);await c.OpenAsync(ct);
@@ -95,15 +94,51 @@ public sealed class ESignalImportService(string connectionString)
         {ct.ThrowIfCancellationRequested();table.Rows.Add(row.RawTime,row.Open,row.High,row.Low,row.Close,checked((int)row.Volume));}
         using(var bulk=new SqlBulkCopy(c,SqlBulkCopyOptions.CheckConstraints,tx){DestinationTableName="#Import",BulkCopyTimeout=0})
         {foreach(DataColumn col in table.Columns)bulk.ColumnMappings.Add(col.ColumnName,col.ColumnName);await bulk.WriteToServerAsync(table,ct);}
+        long? firstChanged;
+        await using(var changed=new SqlCommand("""
+            SELECT MIN(s.RawTime) FROM #Import s LEFT JOIN dbo.PriceData p
+            ON p.DataSetId=@Id AND p.RawTime=s.RawTime
+            WHERE p.Id IS NULL OR p.[Open]<>s.[Open] OR p.High<>s.High OR p.Low<>s.Low
+                OR p.[Close]<>s.[Close] OR p.Volume<>s.Volume
+            """,c,tx))
+        {
+            changed.Parameters.AddWithValue("@Id",id.Value);
+            var value=await changed.ExecuteScalarAsync(ct);
+            firstChanged=value is DBNull or null?null:Convert.ToInt64(value);
+        }
+        if(firstChanged is long affected)
+        {
+            var monitors=await SqlMonitorLoader.LoadAsync(c,tx,ct,true);
+            foreach(var monitor in monitors.Monitors.Where(m=>m.DataSetId==id.Value))
+            {
+                var bucket=PriceBarAggregation.Bounds(DateTimeOffset.FromUnixTimeSeconds(affected).UtcDateTime,monitor.Interval).Start;
+                long boundary=new DateTimeOffset(bucket).ToUnixTimeSeconds();
+                await using var invalidate=new SqlCommand("""
+                    DECLARE @From bigint;
+                    SELECT @From=MIN(RawTime) FROM
+                        (SELECT TOP(10) RawTime FROM dbo.StudyHistory WITH(UPDLOCK,HOLDLOCK)
+                         WHERE StudyColId=@Study AND RawTime<@Affected ORDER BY RawTime DESC) previous;
+                    SET @From=COALESCE(@From,@Affected);
+                    DELETE dbo.StudyHistory WHERE StudyColId=@Study AND RawTime>=@From;
+                    IF OBJECT_ID('dbo.StudyRegeneration','U') IS NOT NULL
+                        DELETE dbo.StudyRegeneration WHERE StudyColId=@Study;
+                    IF OBJECT_ID('dbo.StudyHistoryProjection','U') IS NOT NULL
+                        DELETE dbo.StudyHistoryProjection WHERE StudyColId=@Study;
+                    """,c,tx);
+                invalidate.Parameters.AddWithValue("@Study",monitor.StudyCol.Id);
+                invalidate.Parameters.AddWithValue("@Affected",boundary);
+                await invalidate.ExecuteNonQueryAsync(ct);
+            }
+        }
         await using var write=new SqlCommand("""
-            IF @Replace=1 DELETE dbo.PriceData WHERE DataSetId=@Id;
+
             UPDATE p SET [Open]=s.[Open],High=s.High,Low=s.Low,[Close]=s.[Close],Volume=s.Volume
                 FROM dbo.PriceData p JOIN #Import s ON p.RawTime=s.RawTime WHERE p.DataSetId=@Id;
             INSERT dbo.PriceData(DataSetId,RawTime,[Open],High,Low,[Close],Volume)
                 SELECT @Id,s.RawTime,s.[Open],s.High,s.Low,s.[Close],s.Volume FROM #Import s
                 WHERE NOT EXISTS(SELECT 1 FROM dbo.PriceData p WHERE p.DataSetId=@Id AND p.RawTime=s.RawTime);
             """,c,tx){CommandTimeout=0};
-        write.Parameters.AddWithValue("@Id",id.Value);write.Parameters.AddWithValue("@Replace",plan.Action==PriceImportAction.Replace);
+        write.Parameters.AddWithValue("@Id",id.Value);
         await write.ExecuteNonQueryAsync(ct);await tx.CommitAsync(ct);return id.Value;
     }
 

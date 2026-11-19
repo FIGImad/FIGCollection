@@ -22,11 +22,29 @@ public sealed class Plugins
     }
     public string PathName { get; }
     private readonly Dictionary<string, Type> factories = new(StringComparer.OrdinalIgnoreCase);
+#if FIG_NATIVE
+    private readonly Native.Registry? native;
+    private readonly string[]? nativeNames;
+    public IEnumerable<string> Types => nativeNames is null ? factories.Keys.Order(StringComparer.Ordinal) : nativeNames;
+#else
     public IEnumerable<string> Types => factories.Keys.Order(StringComparer.Ordinal);
+#endif
     public Plugins(string path)
     {
         PathName = Path.GetFullPath(path);
         if (!File.Exists(PathName)) throw new FileNotFoundException("Specify a managed study DLL with --collection-dll", PathName);
+#if FIG_NATIVE
+        using (var stream = File.OpenRead(PathName))
+        using (var pe = new System.Reflection.PortableExecutable.PEReader(stream))
+        {
+            if (pe.PEHeaders.CorHeader == null)
+            {
+                Native.Check(Native.fig_open(PathName, out native, out int count));
+                nativeNames = Enumerable.Range(0, count).Select(i => Native.Read(Native.fig_name(native, i))).ToArray();
+                return;
+            }
+        }
+#endif
         var assembly = new Context(PathName).LoadFromAssemblyPath(PathName);
         foreach (var type in assembly.GetTypes().Where(t => !t.IsAbstract && typeof(IStudyCollectionFactory).IsAssignableFrom(t)))
         {
@@ -38,6 +56,9 @@ public sealed class Plugins
     }
     public Collection Create(string name, string parameters, int interval)
     {
+#if FIG_NATIVE
+        if (native != null) return new Collection(new NativeCollection(native, name, parameters, interval));
+#endif
         if (!factories.TryGetValue(name, out var type)) throw new ArgumentException("Unsupported collection: " + name);
         var factory = (IStudyCollectionFactory)Activator.CreateInstance(type)!;
         var context = new StudyCollectionContext(new StudyColRS { ColType = factory.ColType, ColParams = parameters }, new TickerRS(), new IntervalRS { IntervalLen = checked(interval * 60), Id = interval + "M" }, NullLoggerFactory.Instance);
@@ -46,9 +67,16 @@ public sealed class Plugins
 }
 public sealed class Collection(StudyColBase study) : IDisposable
 {
+#if FIG_NATIVE
+    private readonly NativeCollection? native;
+    internal Collection(NativeCollection collection) : this((StudyColBase)null!) => native = collection;
+#endif
     // Optional plugin diagnostics: keep the host independent of any collection DLL.
     public bool SaveProfiling(string path)
     {
+#if FIG_NATIVE
+        if (native != null) return false;
+#endif
         var type = study.GetType();
         if (type.GetProperty("ProfilingEnabled")?.GetValue(study) is not true) return false;
         var method = type.GetMethod("GetProfilingSnapshot", Type.EmptyTypes);
@@ -67,21 +95,55 @@ public sealed class Collection(StudyColBase study) : IDisposable
         return true;
     }
     private readonly List<PriceDataRS> input = new(1);
-    public int Lookback => study.GetMaxLen();
+    public int Lookback =>
+#if FIG_NATIVE
+        native?.Lookback ??
+#endif
+        study.GetMaxLen();
     public StudyRow Process(Price price)
     {
+#if FIG_NATIVE
+        if (native != null) return native.Process(price);
+#endif
         input.Clear(); input.Add(price.Managed());
         var result = study.Calc(input, 0);
         if (result.Count != 1) throw new InvalidDataException("Plugin returned an unexpected bar count");
+        return ToRow(price, result[0].Studies);
+    }
+    internal static StudyRow ToRow(Price price, IReadOnlyDictionary<string, object?> values)
+    {
         var numbers = new SortedDictionary<string, double?>(StringComparer.Ordinal);
         var text = new SortedDictionary<string, string>(StringComparer.Ordinal);
-        foreach (var (key, value) in result[0].Studies)
+        HashSet<string>? jsonColumns = null;
+        foreach (var (key, original) in values)
         {
+            // Structured analysis outputs are exported losslessly as JSON text.
+            // Scalar JSON values retain the same numeric/text classification as CLR values.
+            if (original is System.Text.Json.JsonElement { ValueKind: System.Text.Json.JsonValueKind.Object or System.Text.Json.JsonValueKind.Array })
+                (jsonColumns ??= new(StringComparer.Ordinal)).Add(key);
+            object? value = original;
+            if (value is System.Text.Json.JsonElement json)
+                value = json.ValueKind switch
+                {
+                    System.Text.Json.JsonValueKind.Object or System.Text.Json.JsonValueKind.Array => json.GetRawText(),
+                    System.Text.Json.JsonValueKind.String => json.GetString(),
+                    System.Text.Json.JsonValueKind.Number => json.GetDouble(),
+                    System.Text.Json.JsonValueKind.True => true,
+                    System.Text.Json.JsonValueKind.False => false,
+                    System.Text.Json.JsonValueKind.Null => null,
+                    _ => throw new InvalidDataException("Unsupported JSON study value: " + key)
+                };
             if (value is string s) text.Add(key, s);
             else if (value == null) numbers.Add(key, null);
             else { var n = Convert.ToDouble(value, System.Globalization.CultureInfo.InvariantCulture); if (!double.IsFinite(n)) throw new InvalidDataException("Nonfinite study value: " + key); numbers.Add(key, n); }
         }
-        return new(price, numbers, text);
+        return new(price, numbers, text) { JsonColumns = (IReadOnlySet<string>?)jsonColumns ?? System.Collections.Frozen.FrozenSet<string>.Empty };
     }
-    public void Dispose() { if (study is IDisposable disposable) disposable.Dispose(); }
+    public void Dispose()
+    {
+#if FIG_NATIVE
+        native?.Dispose();
+#endif
+        if (study is IDisposable disposable) disposable.Dispose();
+    }
 }

@@ -13,7 +13,7 @@ public static class Runner
         foreach (var c in candidates) { using var validate = plugin.Create(o.Collection, c.Json, o.Interval); }
         if (string.IsNullOrWhiteSpace(o.OutputDirectory) || (!o.FixedOutputDirectory && Directory.Exists(o.OutputDirectory) && Directory.EnumerateFileSystemEntries(o.OutputDirectory).Any())) throw new ArgumentException("Choose a new or empty backtest output directory");
         var input = Prices.Load(o); if (input.SourceCount == 0) throw new InvalidDataException("No PriceData rows for dataset " + o.Dataset);
-        var bars = input.Bars; int first = bars.FindIndex(p => p.Time >= Format.Date(o.Start)); if (first < 0) throw new InvalidDataException("No prices in selected backtest dates");
+        var bars = input.Bars; long start = Format.Date(o.Start); int first = bars.FindIndex(p => p.Time >= start); if (first < 0) throw new InvalidDataException("No prices in selected backtest dates");
         foreach (var p in bars) p.Validate();
         cancellation.ThrowIfCancellationRequested();
         if (o.FixedOutputDirectory) FIG.IO.FixedOutputDirectory.Clear(o.OutputDirectory, o.ParametersDirectory, o.Plugin, o.CacheDirectory, o.PricesCsv);
@@ -27,7 +27,7 @@ public static class Runner
                 var runTimer = Stopwatch.StartNew();
                 var c = candidates[index]; using var study = plugin.Create(o.Collection, c.Json, o.Interval); var ledger = new Ledger(o);
                 bool signalSeen = false; int signalWarmupBars = 0;
-                using var chart = new FigDataWriter(Path.Combine(o.OutputDirectory, c.Id + "-chart.figdata"), bars.Count - first, o.Interval * 60, o.Collection);
+                using var chart = new FigDataWriter(Path.Combine(o.OutputDirectory, c.Id + "-chart.figdata"), bars.Count - first, o.Interval * 60, o.Collection, o.FigDataVersion);
                 for (int n = 0; n < bars.Count; n++)
                 {
                     cancellation.ThrowIfCancellationRequested(); if (state.IsExceptional) return;

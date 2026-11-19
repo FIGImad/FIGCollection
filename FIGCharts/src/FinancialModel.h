@@ -13,7 +13,7 @@ struct SideAppearance { int color = 0x37c978; bool show = true; };
 struct FinancialConfig {
     std::string study;
     double aum = 1200000, multiplier = 20, commission = 1.6, quantity = 0, allocation = 1;
-    bool reinvest = false, showWinLoss = true;
+    bool reinvest = false, showWinLoss = true, excludeUnchecked = false;
     std::map<double, SideAppearance> sides;
 };
 inline FinancialConfig financialConfig;
@@ -83,6 +83,9 @@ inline FinancialResult calculateFinancial(const CsvData& data, FinancialConfig& 
     auto dd = [&](double nav, double peak) { return config.reinvest ? (nav/peak-1)*100 : nav-peak; };
     for (size_t i=0; i<values.size(); ++i) {
         double side = currentSide; if (validSide(values[i])) side = sideKey(values[i]); else ++result.missing;
+        // An excluded signal means flat exposure, so an existing included trade
+        // closes at this bar rather than spanning the excluded interval.
+        if(config.excludeUnchecked && side!=0 && !config.sides.at(side).show)side=0;
         double price = data.close[i]; bool closedTrade = false; state.tradePrice = 0;
         if (side != currentSide) {
             if (currentSide != 0 && state.position != 0) {
@@ -145,6 +148,21 @@ inline void testFinancial() {
     c.sides[1.2].show=false;check(r.signalFrom(1,true,c.sides)==4 && r.signalFrom(4,false,c.sides)==1);
     check(r.signalFrom(0,false,c.sides)==r.bars.size() && r.signalFrom(6,true,c.sides)==r.bars.size());
     c.sides[1.1].show=false; auto hidden=calculateFinancial(d,c); check(hidden.bars[5].net==r.bars[5].net);
+    {auto excluded=c;excluded.excludeUnchecked=true;auto filtered=calculateFinancial(d,excluded);
+     check(filtered.signals.size()==1 && filtered.signals[0].second==-1.1);
+     check(filtered.bars[5].closed==60 && filtered.bars[5].commission==-6 && filtered.bars[5].net==54);
+     check(filtered.bars.back().position==0 && filtered.sides.size()==r.sides.size());
+     excluded.sides[-1.1].show=false;auto none=calculateFinancial(d,excluded);
+     check(none.signals.empty() && none.bars.back().net==0 && none.bars.back().commission==0 && none.bars.back().nav==100);
+     excluded=c;excluded.excludeUnchecked=true;excluded.sides[1.1].show=true;
+     auto gaps=calculateFinancial(d,excluded);check(gaps.bars[3].position==0 && gaps.bars[3].closed==120 && gaps.bars[3].commission==-6);
+     auto missingData=d;missingData.studies[0].values[3]=std::numeric_limits<double>::quiet_NaN();
+     check(calculateFinancial(missingData,excluded).bars[3].position==3);
+     excluded.quantity=0;excluded.reinvest=true;auto reference=d;
+     for(auto& side:reference.studies[0].values)if(side!=0 && !excluded.sides.at(side).show)side=0;
+     auto actual=calculateFinancial(d,excluded);excluded.excludeUnchecked=false;auto expected=calculateFinancial(reference,excluded);
+     for(size_t i=0;i<actual.bars.size();++i)check(actual.bars[i].net==expected.bars[i].net && actual.bars[i].position==expected.bars[i].position && actual.bars[i].maxDrawdown==expected.bars[i].maxDrawdown);
+    }
     check(r.at(1.1,2).wins==0 && r.at(1.1,5).wins==1 && r.at(1.1,5).winningPL==120);
     check(r.at(1.2,5).losses==1 && r.at(1.2,5).losingPL==-30 && r.at(-1.1,5).wins==1);
     CsvData even=d;even.close[2]=even.close[1];even.studies[0].values={0,1.1,0,0,0,0,0};

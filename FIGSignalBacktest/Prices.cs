@@ -74,8 +74,9 @@ public static class Prices
         long end = report || o.End == "" ? long.MaxValue : Format.Date(o.End);
         if (!string.IsNullOrWhiteSpace(o.PricesCsv))
         {
-            var raw = PriceCsv.Read(o.PricesCsv, o.MaxBars);
-            return new(Aggregate(raw, o.Interval, end), (ulong)raw.Count, "csv", "");
+            ulong count = 0;
+            IEnumerable<Price> Rows() { foreach (var p in PriceCsv.Stream(o.PricesCsv, o.MaxBars)) { count++; yield return p; } }
+            return new(Aggregate(Rows(), o.Interval, end), count, "csv", "");
         }
         var connectionString = Database.ConnectionString(o.ConnectionString);
         if (o.CacheMode == "off") { var raw = Database.Read(o, connectionString); return new(Aggregate(raw, o.Interval, end), (ulong)raw.Count, "off", ""); }

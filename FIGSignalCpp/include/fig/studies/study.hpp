@@ -17,6 +17,14 @@ class StudyCollection
     [[nodiscard]] virtual StudyBar process(const PriceBar& bar) = 0;
     std::vector<StudyBar> replay(std::span<const PriceBar> prices);
 };
+// Optional streaming interface. The row is owned by the collection and remains
+// valid until the next process call. Existing plugin vtables are unchanged.
+class StreamingStudyCollection
+{
+  public:
+    virtual ~StreamingStudyCollection() = default;
+    virtual const StudyBar& process_view(const PriceBar& bar) = 0;
+};
 class StudyRegistry final
 {
   public:

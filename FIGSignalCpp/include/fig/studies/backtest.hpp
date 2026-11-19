@@ -13,7 +13,9 @@ struct BacktestOptions
     // quantity > 0: fixed contracts; quantity == 0: EFS sizing from initial capital and entry HLC3.
     Decimal quantity_pct{1};
     Decimal capital{9255000}, multiplier{20}, commission{1.60L}, slippage_points{};
-    bool force_close{};
+    bool force_close{}, fixed_output{};
+    int chart_version{2};
+    std::filesystem::path prices_csv;
     // UTC dates, exclusive upper boundaries. Earlier prices still warm the studies.
     std::string start_date{"2010-01-01"}, end_date, train_end{"2023-01-01"}, validation_end{"2025-01-01"};
     std::filesystem::path parameters_directory, output_directory;

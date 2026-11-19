@@ -45,6 +45,7 @@ public static class Reports
             Set("PriceSource", string.IsNullOrWhiteSpace(o.PricesCsv) ? "database" : "csv");
             if (!string.IsNullOrWhiteSpace(o.PricesCsv)) Set("PricesCsv", Path.GetFullPath(o.PricesCsv));
             Set("Collection", o.Collection); Set("CollectionDLL", plugins.PathName); Set("Signal", o.Signal); Set("Dataset", input.Bars[first].DataSetId); Set("IntervalMinutes", o.Interval);
+            Set("FigDataVersion", o.FigDataVersion);
             Set("InitialCapital", o.Capital); Set("Contracts", o.Quantity); Set("Multiplier", o.Multiplier); Set("SizingMode", o.Quantity == 0 ? "efs-aum-hlc3" : "fixed"); Set("QuantityPct", o.QuantityPct); Set("ReinvestAUM", 0);
             Set("CommissionPerContractPerSide", o.Commission); Set("SlippagePointsPerSide", o.Slippage); Set("ForceClose", o.ForceClose);
             Set("StartUTC", o.Start); Set("EndExclusiveUTC", o.End); Set("TrainEndExclusiveUTC", o.TrainEnd); Set("ValidationEndExclusiveUTC", o.ValidationEnd);

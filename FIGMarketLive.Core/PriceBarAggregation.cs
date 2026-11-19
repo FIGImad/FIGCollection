@@ -30,7 +30,7 @@ public static class PriceBarAggregation
         }
         return output;
     }
-    private static (DateTime Start,DateTime End) Bounds(DateTime utc,IntervalRS interval)
+    internal static (DateTime Start,DateTime End) Bounds(DateTime utc,IntervalRS interval)
     {
         var epoch=DateTime.UnixEpoch;
         char unit=interval.Id.Length>0?interval.Id[^1]:'\0';

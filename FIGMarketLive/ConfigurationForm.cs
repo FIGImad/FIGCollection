@@ -14,6 +14,7 @@ internal sealed class ConfigurationForm : Form
     private readonly TextBox connection=new(){Dock=DockStyle.Fill,Multiline=true,Height=80,UseSystemPasswordChar=false};
     private readonly NumericUpDown historyMinutes=new(){Minimum=1,Maximum=43200,Width=120,ThousandsSeparator=true};
     private readonly NumericUpDown backupPollSeconds=new(){Name="BackupPollSeconds",Minimum=1,Maximum=86400,Width=120,ThousandsSeparator=true};
+    private readonly NumericUpDown tickThrottleMilliseconds=new(){Name="TickThrottleMilliseconds",Minimum=1,Maximum=60000,Width=120,ThousandsSeparator=true};
     private readonly NumericUpDown priceReconciliationSeconds=new(){Name="PriceReconciliationSeconds",Minimum=1,Maximum=86400,Width=120,ThousandsSeparator=true};
     private readonly NumericUpDown studySqlTimeout=new(){Name="StudySqlTimeoutSeconds",Minimum=1,Maximum=86400,Width=120,ThousandsSeparator=true};
     private readonly NumericUpDown checkpointEveryBars=new(){Name="CheckpointEveryBars",Minimum=1,Maximum=int.MaxValue,Width=120,ThousandsSeparator=true};
@@ -84,6 +85,7 @@ internal sealed class ConfigurationForm : Form
         connection.Text=settings.ConnectionString;
         historyMinutes.Value=Math.Clamp(settings.PriceHistoryMinutes,1,43200);
         backupPollSeconds.Value=Math.Clamp(settings.PollSeconds,1,86400);
+        tickThrottleMilliseconds.Value=Math.Clamp(settings.TickThrottleMilliseconds,1,60000);
         priceReconciliationSeconds.Value=Math.Clamp(settings.PriceReconciliationSeconds,1,86400);
         studySqlTimeout.Value=Math.Clamp(settings.StudySqlTimeoutSeconds,1,86400);studyBatchSize.Value=Math.Clamp(settings.StudyBatchSize,1,100000);
         checkpointEveryBars.Value=Math.Max(1,settings.CheckpointEveryBars);
@@ -111,6 +113,9 @@ internal sealed class ConfigurationForm : Form
         backupRow.Controls.Add(new Label{Text="Backup study reconciliation poll (seconds; events trigger normal updates)",AutoSize=true,Margin=new(3,6,3,3)});backupRow.Controls.Add(backupPollSeconds);Add(regenerationLayout,backupRow);
         var priceReconciliationRow=new FlowLayoutPanel{AutoSize=true,Dock=DockStyle.Fill};
         priceReconciliationRow.Controls.Add(new Label{Text="Streaming price reconciliation (seconds; 300 = 5 minutes)",AutoSize=true,Margin=new(3,6,3,3)});priceReconciliationRow.Controls.Add(priceReconciliationSeconds);Add(priceSyncLayout,priceReconciliationRow);
+        var throttleRow=new FlowLayoutPanel{AutoSize=true,Dock=DockStyle.Fill};
+        throttleRow.Controls.Add(new Label{Text="Tick throttle duration (milliseconds; 1,000 = 1 second)",AutoSize=true,Margin=new(3,6,3,3)});throttleRow.Controls.Add(tickThrottleMilliseconds);Add(priceSyncLayout,throttleRow);
+        Add(priceSyncLayout,new Label{Text="Buffers incoming price updates between database writes. Stop and start price sync to apply changes.",AutoSize=true,MaximumSize=new(820,0)});
         var studyLimits=new FlowLayoutPanel{AutoSize=true,Dock=DockStyle.Fill};
         studyLimits.Controls.Add(new Label{Text="SQL Query Timeout (seconds)",AutoSize=true,Margin=new(3,6,3,3)});studyLimits.Controls.Add(studySqlTimeout);
         Add(dbLayout,studyLimits);
@@ -528,7 +533,7 @@ internal sealed class ConfigurationForm : Form
         await RefreshDataSetsAsync(ct);selectionStatus.Text=$"DataSet {selected.DataSetId}, its price/study/checkpoint rows and StudyCols were removed."+(preview.RemoveTicker?$" Ticker {selected.TickerId} and its provider mappings were also removed.":"");
     }
 
-    private string DatabaseSignature()=>JsonSerializer.Serialize(new{Connection=connection.Text.Trim(),History=(int)historyMinutes.Value,BackupPoll=(int)backupPollSeconds.Value,PriceReconciliation=(int)priceReconciliationSeconds.Value,StudyTimeout=(int)studySqlTimeout.Value,StudyBatch=(int)studyBatchSize.Value,CheckpointEvery=(int)checkpointEveryBars.Value});
+    private string DatabaseSignature()=>JsonSerializer.Serialize(new{Connection=connection.Text.Trim(),History=(int)historyMinutes.Value,BackupPoll=(int)backupPollSeconds.Value,PriceReconciliation=(int)priceReconciliationSeconds.Value,TickThrottle=(int)tickThrottleMilliseconds.Value,StudyTimeout=(int)studySqlTimeout.Value,StudyBatch=(int)studyBatchSize.Value,CheckpointEvery=(int)checkpointEveryBars.Value});
     private string ResolvePluginRoot()=>Path.GetFullPath(settings.PluginPath,Path.GetDirectoryName(Path.GetFullPath(path))!);
 
     private bool ConfirmSaveLocal(string reason)
@@ -554,15 +559,16 @@ internal sealed class ConfigurationForm : Form
             string pluginPath=pluginEditor?.DraftPath()??settings.PluginPath;
             if(string.IsNullOrWhiteSpace(pluginPath))throw new InvalidDataException("Specify the plugin folder in Collection Types.");
             _=Path.GetFullPath(pluginPath,Path.GetDirectoryName(Path.GetFullPath(path))!);
-            var original=(settings.ConnectionString,settings.Adapter,settings.Broker,settings.PriceHistoryMinutes,settings.PollSeconds,settings.PriceReconciliationSeconds,settings.PluginPath,settings.StudySqlTimeoutSeconds,settings.StudyBatchSize,settings.CheckpointEveryBars);
+            var original=(settings.ConnectionString,settings.Adapter,settings.Broker,settings.PriceHistoryMinutes,settings.PollSeconds,settings.PriceReconciliationSeconds,settings.TickThrottleMilliseconds,settings.PluginPath,settings.StudySqlTimeoutSeconds,settings.StudyBatchSize,settings.CheckpointEveryBars);
             settings.Adapter=draft;
             settings.ConnectionString=connection.Text.Trim();settings.Broker=null;settings.PriceHistoryMinutes=(int)historyMinutes.Value;
             settings.PollSeconds=(int)backupPollSeconds.Value;
             settings.PriceReconciliationSeconds=(int)priceReconciliationSeconds.Value;
+            settings.TickThrottleMilliseconds=(int)tickThrottleMilliseconds.Value;
             settings.PluginPath=pluginPath;
             settings.StudySqlTimeoutSeconds=(int)studySqlTimeout.Value;settings.StudyBatchSize=(int)studyBatchSize.Value;settings.CheckpointEveryBars=(int)checkpointEveryBars.Value;
             try{SettingsFile.Save(path,settings);}
-            catch{(settings.ConnectionString,settings.Adapter,settings.Broker,settings.PriceHistoryMinutes,settings.PollSeconds,settings.PriceReconciliationSeconds,settings.PluginPath,settings.StudySqlTimeoutSeconds,settings.StudyBatchSize,settings.CheckpointEveryBars)=original;throw;}
+            catch{(settings.ConnectionString,settings.Adapter,settings.Broker,settings.PriceHistoryMinutes,settings.PollSeconds,settings.PriceReconciliationSeconds,settings.TickThrottleMilliseconds,settings.PluginPath,settings.StudySqlTimeoutSeconds,settings.StudyBatchSize,settings.CheckpointEveryBars)=original;throw;}
             savedDatabase=DatabaseSignature();savedAdapter=BrokerSignature();savedPluginPath=settings.PluginPath.Trim();ConfigurationSaved=true;return true;
         }
         catch(Exception ex){MessageBox.Show(this,ex.Message,"Cannot save configuration");return false;}

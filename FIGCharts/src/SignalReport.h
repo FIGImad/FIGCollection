@@ -1,15 +1,38 @@
 #pragma once
 struct SignalReportRow {
     size_t entry=0, exit=0; double side=0, quantity=0, gross=0, fees=0, net=0, percent=0; bool open=false;
+    double entryPrice=0,exitPrice=0,entryTime=0,exitTime=0;
+    enum class Kind { Signal, Summary, Spacer };
+    Kind kind=Kind::Signal; size_t count=0, barsHeld=0; double entryCapital=0;
+    bool operator==(const SignalReportRow&) const = default;
 };
 
 std::vector<SignalReportRow> signalReportRows;
+std::vector<std::vector<std::wstring>> signalReportCells;
+size_t signalReportFormattedRows=0;
+const std::vector<std::wstring>& reportCells(size_t i);
 std::vector<std::pair<int,bool>> signalReportSorts{{8,true}};
 const wchar_t* signalReportColumnNames[]{L"Entry bar",L"SIDE",L"Entry time",L"Exit time / status",L"Entry price",L"Exit / mark",L"Quantity",L"Gross P/L",L"Net P/L",L"Commission",L"Return %",L"Bars held"};
 void sortReportColumn(int column,bool extend){
     auto it=std::find_if(signalReportSorts.begin(),signalReportSorts.end(),[&](auto key){return key.first==column;});
     bool descending=it==signalReportSorts.end()?column>=6:!it->second;
     if(!extend)signalReportSorts={{column,descending}};else if(it==signalReportSorts.end())signalReportSorts.emplace_back(column,descending);else it->second=descending;
+}
+// Group contiguous exact signed SIDE values without changing secondary ordering.
+void groupSignalReportRows() {
+    if(signalReportSorts.empty() || signalReportSorts.front().first!=1)return;
+    auto rows=std::move(signalReportRows);signalReportRows.clear();
+    for(size_t begin=0;begin<rows.size();){
+        size_t end=begin;SignalReportRow total{};total.kind=SignalReportRow::Kind::Summary;total.side=rows[begin].side;
+        while(end<rows.size() && rows[end].side==total.side){
+            const auto& r=rows[end++];signalReportRows.push_back(r);
+            ++total.count;total.quantity+=r.quantity;total.gross+=r.gross;total.net+=r.net;total.fees+=r.fees;total.barsHeld+=r.exit-r.entry;total.entryCapital+=r.entryCapital;
+        }
+        total.percent=total.entryCapital>0?100*total.net/total.entryCapital:0;
+        signalReportRows.push_back(total);
+        if(end<rows.size()){SignalReportRow spacer{};spacer.kind=SignalReportRow::Kind::Spacer;signalReportRows.push_back(spacer);}
+        begin=end;
+    }
 }
 std::wstring signalReportStamp;
 std::vector<int> signalReportWidths{100,100,180,180,100,100,100,100,100,100,100,100};
@@ -25,7 +48,7 @@ void fitSignalReportColumns(){
     for(int col=0;col<12;++col){if(widths[col]==0)continue;
         LVCOLUMNW column{};column.mask=LVCF_TEXT;column.pszText=text;column.cchTextMax=1024;ListView_GetColumn(signalReportList,col,&column);
         SIZE size{};GetTextExtentPoint32W(dc,text,lstrlenW(text),&size);int width=static_cast<int>(size.cx)+28;
-        for(int row=0;row<ListView_GetItemCount(signalReportList);++row){ListView_GetItemText(signalReportList,row,col,text,1024);GetTextExtentPoint32W(dc,text,lstrlenW(text),&size);width=std::max(width,static_cast<int>(size.cx)+20);}
+        for(size_t row=0;row<signalReportRows.size();++row){const auto& cell=reportCells(row)[col];GetTextExtentPoint32W(dc,cell.c_str(),static_cast<int>(cell.size()),&size);width=std::max(width,static_cast<int>(size.cx)+20);}
         widths[col]=width;ListView_SetColumnWidth(signalReportList,col,width);
     }
     SelectObject(dc,old);ReleaseDC(signalReportList,dc);signalReportWidths=std::move(widths);
@@ -42,9 +65,20 @@ std::wstring reportTime(double seconds){
     auto utc=utcSystemTime(seconds);SYSTEMTIME local{};DYNAMIC_TIME_ZONE_INFORMATION zone{};GetDynamicTimeZoneInformation(&zone);if(!SystemTimeToTzSpecificLocalTimeEx(&zone,&utc,&local))local=utc;
     wchar_t text[32];swprintf_s(text,L"%04u-%02u-%02u %02u:%02u",local.wYear,local.wMonth,local.wDay,local.wHour,local.wMinute);return text;
 }
+const std::vector<std::wstring>& reportCells(size_t i) {
+    auto& cells=signalReportCells[i];if(!cells.empty())return cells;
+    const auto& r=signalReportRows[i];++signalReportFormattedRows;
+    if(r.kind==SignalReportRow::Kind::Spacer){cells.resize(12);return cells;}
+    if(r.kind==SignalReportRow::Kind::Summary){
+        cells={std::to_wstring(r.count)+L" signals",fromUtf8(sideName(r.side)),L"",L"",L"",L"",reportNumber(r.quantity),financialNumber(r.gross,2,true),financialNumber(r.net,2,true),reportNumber(r.fees),r.entryCapital>0?reportNumber(r.percent):L"",financialNumber(static_cast<double>(r.barsHeld),0)};return cells;
+    }
+    cells={financialNumber(static_cast<double>(r.entry+1),0),fromUtf8(sideName(r.side)),reportTime(r.entryTime),r.open?L"Open (marked)":reportTime(r.exitTime),reportNumber(r.entryPrice),reportNumber(r.exitPrice),reportNumber(r.quantity),financialNumber(r.gross,2,true),financialNumber(r.net,2,true),reportNumber(r.fees),reportNumber(r.percent),financialNumber(static_cast<double>(r.exit-r.entry),0)};
+    return cells;
+}
 void refreshSignalReport() {
     size_t selected=SIZE_MAX;int old=ListView_GetNextItem(signalReportList,-1,LVNI_SELECTED);
-    if(old>=0 && old<static_cast<int>(signalReportRows.size()))selected=signalReportRows[old].entry;
+    if(old>=0 && old<static_cast<int>(signalReportRows.size()) && signalReportRows[old].kind==SignalReportRow::Kind::Signal)selected=signalReportRows[old].entry;
+    auto previousRows=std::move(signalReportRows);
     signalReportRows.clear();
     auto prefix=controlText(signalReportWindow,1902);
     for(const auto& [entry,side]:financialResult.signals) {
@@ -55,31 +89,33 @@ void refreshSignalReport() {
         double gross=(data.close[exit]-data.close[entry])*qty*financialConfig.multiplier;
         double fees=std::abs(qty)*financialConfig.commission*(open?1:2),net=gross-fees;
         double basis=std::abs(qty)*data.close[entry]*financialConfig.multiplier;
-        signalReportRows.push_back({entry,exit,side,std::abs(qty),gross,fees,net,basis>0?100*net/basis:0,open});
+        signalReportRows.push_back({entry,exit,side,std::abs(qty),gross,fees,net,basis>0?100*net/basis:0,open,data.close[entry],data.close[exit],data.time[entry],data.time[exit]});
+        signalReportRows.back().entryCapital=basis;
     }
     auto value=[](const SignalReportRow& r,int col)->double {switch(col){case 0:return static_cast<double>(r.entry);case 1:return r.side;case 2:return static_cast<double>(r.entry);case 3:return static_cast<double>(r.exit);case 4:return data.close[r.entry];case 5:return data.close[r.exit];case 6:return r.quantity;case 7:return r.gross;case 8:return r.net;case 9:return r.fees;case 10:return r.percent;default:return static_cast<double>(r.exit-r.entry);}};
     std::stable_sort(signalReportRows.begin(),signalReportRows.end(),[&](const auto& a,const auto& b){for(auto [column,descending]:signalReportSorts){double av=value(a,column),bv=value(b,column);if(av!=bv)return descending?av>bv:av<bv;}return a.entry<b.entry;});
-    // Keep the list, scroll position and window activation intact during live updates.
-    // The double-buffered list repaints only cells whose displayed text changed.
-    int existing=ListView_GetItemCount(signalReportList);
-    while(existing>static_cast<int>(signalReportRows.size()))ListView_DeleteItem(signalReportList,--existing);
-    for(size_t i=0;i<signalReportRows.size();++i){const auto& r=signalReportRows[i];
-        std::wstring cells[]{financialNumber(static_cast<double>(r.entry+1),0),fromUtf8(sideName(r.side)),reportTime(data.time[r.entry]),r.open?L"Open (marked)":reportTime(data.time[r.exit]),reportNumber(data.close[r.entry]),reportNumber(data.close[r.exit]),reportNumber(r.quantity),financialNumber(r.gross,2,true),financialNumber(r.net,2,true),reportNumber(r.fees),reportNumber(r.percent),financialNumber(static_cast<double>(r.exit-r.entry),0)};
-        if(static_cast<int>(i)>=existing){LVITEMW item{};item.mask=LVIF_TEXT;item.iItem=static_cast<int>(i);item.pszText=cells[0].data();ListView_InsertItem(signalReportList,&item);}
-        for(int c=0;c<12;++c){wchar_t previous[1024]{};ListView_GetItemText(signalReportList,static_cast<int>(i),c,previous,1024);if(cells[c]!=previous)ListView_SetItemText(signalReportList,static_cast<int>(i),c,cells[c].data());}
-        UINT state=r.entry==selected?LVIS_SELECTED|LVIS_FOCUSED:0;
+    const size_t signalCount=signalReportRows.size();groupSignalReportRows();
+    // Format text on demand; retain cached strings for unchanged rows.
+    signalReportCells.resize(signalReportRows.size());
+    if(ListView_GetItemCount(signalReportList)!=static_cast<int>(signalReportRows.size()))
+        ListView_SetItemCountEx(signalReportList,static_cast<int>(signalReportRows.size()),LVSICF_NOINVALIDATEALL|LVSICF_NOSCROLL);
+    for(size_t i=0;i<signalReportRows.size();++i){
+        if(i>=previousRows.size() || !(signalReportRows[i]==previousRows[i])){
+            signalReportCells[i].clear();ListView_RedrawItems(signalReportList,static_cast<int>(i),static_cast<int>(i));
+        }
+        UINT state=signalReportRows[i].kind==SignalReportRow::Kind::Signal && signalReportRows[i].entry==selected?LVIS_SELECTED|LVIS_FOCUSED:0;
         if(ListView_GetItemState(signalReportList,static_cast<int>(i),LVIS_SELECTED|LVIS_FOCUSED)!=state)ListView_SetItemState(signalReportList,static_cast<int>(i),state,LVIS_SELECTED|LVIS_FOCUSED);
     }
     std::wstring order;for(auto [column,descending]:signalReportSorts){if(!order.empty())order+=L", ";order+=signalReportColumnNames[column];order+=descending?L" descending":L" ascending";}
-    auto title=L"Signal report - "+std::to_wstring(signalReportRows.size())+L" signals | Sort: "+order+L" | Shift-click adds sort columns";
+    auto title=L"Signal report - "+std::to_wstring(signalCount)+L" signals | Sort: "+order+L" | Shift-click adds sort columns";
     wchar_t previousTitle[2048]{};GetWindowTextW(signalReportWindow,previousTitle,2048);if(title!=previousTitle)SetWindowTextW(signalReportWindow,title.c_str());
 }
-void reportGoTo(){int i=ListView_GetNextItem(signalReportList,-1,LVNI_SELECTED);if(i>=0 && i<static_cast<int>(signalReportRows.size()))goToSignal(signalReportRows[i].entry);}
+void reportGoTo(){int i=ListView_GetNextItem(signalReportList,-1,LVNI_SELECTED);if(i>=0 && i<static_cast<int>(signalReportRows.size()) && signalReportRows[i].kind==SignalReportRow::Kind::Signal)goToSignal(signalReportRows[i].entry);}
 std::wstring signalReportCsv() {
     std::wstring result;wchar_t text[1024]{};
     for(int row=-1;row<ListView_GetItemCount(signalReportList);++row){for(int col=0;col<12;++col){
         if(col)result+=L',';
-        if(row<0){LVCOLUMNW c{};c.mask=LVCF_TEXT;c.pszText=text;c.cchTextMax=1024;ListView_GetColumn(signalReportList,col,&c);}else ListView_GetItemText(signalReportList,row,col,text,1024);
+        if(row<0){LVCOLUMNW c{};c.mask=LVCF_TEXT;c.pszText=text;c.cchTextMax=1024;ListView_GetColumn(signalReportList,col,&c);}else wcsncpy_s(text,reportCells(row)[col].c_str(),_TRUNCATE);
         result+=L'"';for(const wchar_t* p=text;*p;++p){if(*p==L'"')result+=L'"';result+=*p;}result+=L'"';
     }result+=L"\r\n";}return result;
 }
@@ -115,6 +151,12 @@ LRESULT CALLBACK signalReportProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         auto stamp=s.str();if(stamp!=signalReportStamp){signalReportStamp=stamp;refreshSignalReport();}
         return 0;}
     case WM_NOTIFY:{auto n=reinterpret_cast<NMHDR*>(lp);
+        if(n->code==LVN_GETDISPINFOW && n->hwndFrom==signalReportList){
+            auto& item=reinterpret_cast<NMLVDISPINFOW*>(lp)->item;
+            if((item.mask&LVIF_TEXT) && item.pszText && item.cchTextMax>0 && item.iItem>=0 && static_cast<size_t>(item.iItem)<signalReportRows.size() && item.iSubItem>=0 && item.iSubItem<12)
+                wcsncpy_s(item.pszText,item.cchTextMax,reportCells(item.iItem)[item.iSubItem].c_str(),_TRUNCATE);
+            return 0;
+        }
         if(n->code==NM_DBLCLK){reportGoTo();return 0;}
         if(n->code==LVN_KEYDOWN){if(reinterpret_cast<NMLVKEYDOWN*>(lp)->wVKey==VK_RETURN)reportGoTo();return 0;}
         if(n->code==LVN_COLUMNCLICK){sortReportColumn(reinterpret_cast<NMLISTVIEW*>(lp)->iSubItem,(GetKeyState(VK_SHIFT)&0x8000)!=0);refreshSignalReport();return 0;}
@@ -124,6 +166,7 @@ LRESULT CALLBACK signalReportProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
                 auto pen=CreatePen(PS_SOLID,1,legendBorderColor());SelectObject(d->nmcd.hdc,pen);
                 int top=ListView_GetTopIndex(signalReportList),count=ListView_GetCountPerPage(signalReportList)+1;
                 for(int row=top;row<std::min(top+count,ListView_GetItemCount(signalReportList));++row){
+                    if(signalReportRows[row].kind==SignalReportRow::Kind::Spacer)continue;
                     RECT r{};ListView_GetItemRect(signalReportList,row,&r,LVIR_BOUNDS);
                     MoveToEx(d->nmcd.hdc,0,r.bottom-1,nullptr);LineTo(d->nmcd.hdc,client.right,r.bottom-1);
                     for(int col=0;col<12;++col){RECT cell{};ListView_GetSubItemRect(signalReportList,row,col,LVIR_BOUNDS,&cell);
@@ -133,7 +176,7 @@ LRESULT CALLBACK signalReportProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
                 RestoreDC(d->nmcd.hdc,saved);DeleteObject(pen);return CDRF_DODEFAULT;
             }
             if(d->nmcd.dwDrawStage==CDDS_ITEMPREPAINT)return CDRF_NOTIFYSUBITEMDRAW;
-            if(d->nmcd.dwDrawStage==(CDDS_ITEMPREPAINT|CDDS_SUBITEM) && d->nmcd.dwItemSpec<signalReportRows.size()){const auto& row=signalReportRows[d->nmcd.dwItemSpec];auto it=financialConfig.sides.find(row.side);d->clrText=appTextColor();if(it!=financialConfig.sides.end()){int c=it->second.color;d->clrText=RGB((c>>16)&255,(c>>8)&255,c&255);}if(d->iSubItem==7 || d->iSubItem==8){double pl=d->iSubItem==7?row.gross:row.net;d->clrText=pl<0?RGB(240,70,70):pl>0?RGB(35,190,90):appTextColor();}return CDRF_NEWFONT;}}
+            if(d->nmcd.dwDrawStage==(CDDS_ITEMPREPAINT|CDDS_SUBITEM) && d->nmcd.dwItemSpec<signalReportRows.size()){const auto& row=signalReportRows[d->nmcd.dwItemSpec];if(row.kind==SignalReportRow::Kind::Summary)d->clrTextBk=preferences.dark?RGB(42,54,68):RGB(225,234,243);auto it=financialConfig.sides.find(row.side);d->clrText=appTextColor();if(it!=financialConfig.sides.end()){int c=it->second.color;d->clrText=RGB((c>>16)&255,(c>>8)&255,c&255);}if(d->iSubItem==7 || d->iSubItem==8){double pl=d->iSubItem==7?row.gross:row.net;d->clrText=pl<0?RGB(240,70,70):pl>0?RGB(35,190,90):appTextColor();}return CDRF_NEWFONT;}}
         break;}
     }return DefWindowProcW(hwnd,msg,wp,lp);
 }
@@ -149,7 +192,7 @@ void showSignalReport(){
         auto copy=CreateWindowW(L"BUTTON",L"Copy CSV",WS_CHILD|WS_VISIBLE|WS_TABSTOP,370,8,30,26,signalReportWindow,reinterpret_cast<HMENU>(1905),wc.hInstance,nullptr);iconButton(copy,2016,L"Copy displayed signals as CSV to clipboard");
         for(auto h:{label,filter,clear})SendMessage(h,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);
         SendMessage(filter,EM_SETCUEBANNER,FALSE,reinterpret_cast<LPARAM>(L"e.g. 4.9"));SendMessage(filter,EM_SETLIMITTEXT,100,0);
-        signalReportList=CreateWindowW(WC_LISTVIEWW,L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|LVS_REPORT|LVS_SINGLESEL|LVS_SHOWSELALWAYS,8,8,1200,520,signalReportWindow,nullptr,wc.hInstance,nullptr);
+        signalReportList=CreateWindowW(WC_LISTVIEWW,L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|LVS_REPORT|LVS_OWNERDATA|LVS_SINGLESEL|LVS_SHOWSELALWAYS,8,8,1200,520,signalReportWindow,nullptr,wc.hInstance,nullptr);
         SendMessage(signalReportList,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);ListView_SetExtendedListViewStyle(signalReportList,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER);
         const wchar_t* names[]{L"Entry bar",L"SIDE",L"Entry time",L"Exit time / status",L"Entry price",L"Exit / mark",L"Quantity",L"Gross P/L",L"Net P/L",L"Commission",L"Return %",L"Bars held"};
         for(int i=0;i<12;++i){LVCOLUMNW c{};c.mask=LVCF_TEXT|LVCF_WIDTH|LVCF_FMT;c.pszText=const_cast<wchar_t*>(names[i]);c.cx=i==2||i==3?180:100;c.fmt=i>=4?LVCFMT_RIGHT:LVCFMT_LEFT;ListView_InsertColumn(signalReportList,i,&c);}

@@ -6,8 +6,10 @@
     <Project Path="tests/FIGCollectionProbe.vcxproj" Id="c21bd265-36aa-476c-983f-59fb30d64235" />
   </Folder>
   <Project Path="../FIGCharts/FIGCharts.vcxproj" Id="c586ea96-11b2-4dbc-b9cc-6a12d888f240" />
-  <Project Path="../FIGOptimizationRunner/FIGOptimizationRunner.csproj" />
-  <Project Path="../FIGSignalBacktest/FIGSignalBacktest.csproj" />
+  <Project Path="../FigSignalBacktestCpp/FigBacktest.Engine.csproj" />
+  <Project Path="../FigSignalBacktestCpp/FigSignalBacktestCpp.vcxproj" Id="244fd3bb-c132-41d1-b483-1c5922971122" />
+  <Project Path="../FigSignalBacktestCpp/L2Gen/FIG.StudyCollections.L2Gen.vcxproj" Id="7c8b8508-28ec-4bec-a74c-d17b18d42c56" />
+  <Project Path="../FigSignalBacktestCpp/MarketTrend/FIG.StudyCollections.MarketTrend.vcxproj" Id="15967639-46dd-46d4-a514-1be58e0d1a25" />
   <Project Path="FIGSignalCpp.vcxproj" Id="b59c5936-61e0-4cc0-928b-c0a9f1a8ac31" />
   <Project Path="FIGStudyCollection.ADX.vcxproj" Id="f0874c81-e698-47fd-bd7b-a0e18c081625" />
   <Project Path="FIGStudyCollection.DotNetLADX.vcxproj" Id="7239420d-25e2-4f52-b581-1a2bd62823ac" />

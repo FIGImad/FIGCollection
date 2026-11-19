@@ -1,5 +1,5 @@
 #pragma once
-constexpr int GotoYear=1960;
+constexpr int GotoYear=1960, GotoWindowLock=1965;
 bool readGotoInputs(SYSTEMTIME& value){
     WORD* fields[]{&value.wYear,&value.wMonth,&value.wDay,&value.wHour,&value.wMinute};
     for(int i=0;i<5;++i){wchar_t text[16]{};GetDlgItemTextW(gotoWindow,GotoYear+i,text,16);int length=lstrlenW(text);if(length==0 || (i==0 && length!=4))return false;

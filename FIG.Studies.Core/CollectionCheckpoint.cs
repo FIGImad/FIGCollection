@@ -21,7 +21,7 @@ public sealed record CheckpointValue(string Kind, JsonElement Value)
         var kind = value switch
         {
             null => "null", decimal => "decimal", double => "double", float => "float",
-            int => "int", long => "long", bool => "bool", string => "string",
+            int => "int", long => "long", bool => "bool", string => "string", JsonElement => "json",
             _ => throw new NotSupportedException($"Checkpoint output type {value.GetType().Name} is unsupported.")
         };
         return new(kind, JsonSerializer.SerializeToElement(value));
@@ -31,7 +31,7 @@ public sealed record CheckpointValue(string Kind, JsonElement Value)
     {
         "null" => null, "decimal" => Value.GetDecimal(), "double" => Value.GetDouble(),
         "float" => Value.GetSingle(), "int" => Value.GetInt32(), "long" => Value.GetInt64(),
-        "bool" => Value.GetBoolean(), "string" => Value.GetString(),
+        "bool" => Value.GetBoolean(), "string" => Value.GetString(), "json" => Value.Clone(),
         _ => throw new InvalidDataException("Unknown checkpoint output type.")
     };
 }

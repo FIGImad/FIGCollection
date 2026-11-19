@@ -32,7 +32,7 @@ public static class CheckpointReplay
     }
     public static async Task<CheckpointReplayResult> CalculateAsync(Func<StudyColBase> create,IReadOnlyList<PriceDataRS> prices,
         StudyRecoverySnapshot recovery,Func<CheckpointCandidate,CancellationToken,Task<CollectionCheckpoint?>> load,
-        Func<CheckpointPriceWindow,CancellationToken,Task<List<PriceDataRS>>> hydrate,byte[] definition,int everyBars,bool enabled,CancellationToken ct=default,StudyProcessingTiming? processing=null)
+        Func<CheckpointPriceWindow,CancellationToken,Task<List<PriceDataRS>>> hydrate,byte[] definition,int everyBars,bool enabled,CancellationToken ct=default,StudyProcessingTiming? processing=null,Action<StudyColBase,byte[]>? completed=null)
     {
         processing??=new StudyProcessingTiming();
         if(everyBars<1)throw new ArgumentOutOfRangeException(nameof(everyBars));
@@ -84,6 +84,7 @@ public static class CheckpointReplay
                 {warning=$"Checkpoint capture failed: {ex.Message}. Studies were calculated; checkpoint recovery may require replay.";}
             }
         }
+        if(bars.Count>0)completed?.Invoke(collection,bars[^1].Studies);
         return new(bars,saved,prefix,definition,everyBars,supported,prices.Count>1?prices[^2].RawTime:null,message,warning);
     }
 }

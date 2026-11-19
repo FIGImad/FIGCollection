@@ -98,8 +98,9 @@ public sealed class PriceSyncEngine(MarketLiveSettings settings,IMarketDataAdapt
         await using var stream=adapter.StreamBarsAsync(new(instrument,seconds,IncludeExtendedHours:true),session.Token).GetAsyncEnumerator(session.Token);
         Task<bool>? pending=null;long started=Environment.TickCount64;
         var buffered=new SortedDictionary<long,MarketBar>();
-        long nextPublish=started+1000;
-        Task tick=Task.Delay(1000,session.Token);
+        int throttleMilliseconds=settings.TickThrottleMilliseconds;
+        long nextPublish=started+throttleMilliseconds;
+        Task tick=Task.Delay(throttleMilliseconds,session.Token);
         try
         {
             pending=stream.MoveNextAsync().AsTask();
@@ -118,8 +119,8 @@ public sealed class PriceSyncEngine(MarketLiveSettings settings,IMarketDataAdapt
                         buffered.Clear();
                     }
                     if(Environment.TickCount64-started>=settings.PriceReconciliationSeconds*1000L)return;
-                    nextPublish=Environment.TickCount64+1000;
-                    tick=Task.Delay(1000,session.Token);
+                    nextPublish=Environment.TickCount64+throttleMilliseconds;
+                    tick=Task.Delay(throttleMilliseconds,session.Token);
                 }
                 if(await Task.WhenAny(pending,tick)!=pending)continue;
                 if(!await pending)throw new IOException("Bar subscription ended; reconnect and catch-up required.");

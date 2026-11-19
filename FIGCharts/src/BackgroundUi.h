@@ -35,6 +35,7 @@ bool askBackgroundName(std::string& name){
     if(!dialog)throw std::runtime_error("Could not open rule name dialog.");
     auto add=[&](const wchar_t* cls,const wchar_t* label,int id,int x,int y,int w,int h,DWORD style){auto child=CreateWindowW(cls,label,WS_CHILD|WS_VISIBLE|style,x,y,w,h,dialog,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),wc.hInstance,nullptr);SendMessage(child,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);return child;};
     auto edit=add(L"EDIT",wide(name).c_str(),100,12,15,380,26,WS_BORDER|ES_AUTOHSCROLL|WS_TABSTOP);SendMessage(edit,EM_SETLIMITTEXT,200,0);
+    preserveInputCursor(edit);
     for(auto pair:{std::pair{IDOK,L"OK"},std::pair{IDCANCEL,L"Cancel"}}){auto button=add(L"BUTTON",pair.second,pair.first,pair.first==IDOK?212:306,62,86,28,WS_TABSTOP|(pair.first==IDOK?BS_DEFPUSHBUTTON:0));SetWindowSubclass(button,themedButtonProc,10,0);}
     themeTitleBar(dialog);EnableWindow(backgroundWindow,FALSE);ShowWindow(dialog,SW_SHOW);SetFocus(edit);SendMessage(edit,EM_SETSEL,0,-1);
     MSG message{};while(!state.done){int result=GetMessage(&message,nullptr,0,0);if(result<=0){if(result==0)PostQuitMessage(static_cast<int>(message.wParam));break;}if(!IsDialogMessage(dialog,&message)){TranslateMessage(&message);DispatchMessage(&message);}}
@@ -179,5 +180,6 @@ void showBackgroundRules() {
     }
     backgroundDraft=backgroundRules;backgroundRuleIndex=backgroundDraft.empty()?-1:0;
     filterBackgroundStudies(BgStudy,L"");filterBackgroundStudies(BgValueStudy,L"");
-    rebuildBackgroundList();applyTheme();SetWindowSubclass(GetDlgItem(backgroundWindow,BgColor),backgroundColorProc,12,0);ShowWindow(backgroundWindow,testing?SW_HIDE:SW_SHOW);if(!testing)SetForegroundWindow(backgroundWindow);
+    rebuildBackgroundList();applyTheme();SetWindowSubclass(GetDlgItem(backgroundWindow,BgColor),backgroundColorProc,12,0);if(!restoringWorkspace){ShowWindow(backgroundWindow,testing?SW_HIDE:SW_SHOW);if(!testing)SetForegroundWindow(backgroundWindow);}
 }
+

@@ -21,13 +21,42 @@ void restoreLiveMode(bool enabled){
  stopLiveMode();
  if(enabled&&databaseSource()){liveMode=true;SetTimer(window,LiveTimer,livePollingMilliseconds(),nullptr);}
 }
+constexpr int ProjectionFirst=2250;
 void syncLiveMode(){
  bool enabled=databaseSource();if(!enabled&&liveMode)stopLiveMode();
- if(auto menu=GetMenu(window)){EnableMenuItem(menu,LiveMode,MF_BYCOMMAND|(enabled?MF_ENABLED:MF_GRAYED));CheckMenuItem(menu,LiveMode,MF_BYCOMMAND|(liveMode?MF_CHECKED:MF_UNCHECKED));}
+ if(auto menu=GetMenu(window)){for(int i=0;i<5;++i){
+  EnableMenuItem(menu,ProjectionFirst+i,MF_BYCOMMAND|(enabled?MF_ENABLED:MF_GRAYED));
+  CheckMenuItem(menu,ProjectionFirst+i,MF_BYCOMMAND|(projectionMode==i?MF_CHECKED:MF_UNCHECKED));
+ }EnableMenuItem(menu,LiveMode,MF_BYCOMMAND|(enabled?MF_ENABLED:MF_GRAYED));CheckMenuItem(menu,LiveMode,MF_BYCOMMAND|(liveMode?MF_CHECKED:MF_UNCHECKED));}
 }
 void showSignalReport();
 void refreshSignalReport();
-void applyLiveBars(const CsvData& incoming){
+CsvData cachedProjection;
+bool setProjection(const CsvData& tail,bool rebuild){
+ if(!projectionMode)return false;
+ if(!tail.time.empty()){
+  cachedProjection=tail;
+  bool wasWaiting=usingPreviousProjection;
+  usingPreviousProjection=false;
+  if(rebuild || projectionView.time.empty())projectionView=data;
+  bool changed=mergeDatabaseTail(projectionView,tail);
+  if(changed && legendDisplayBar>=data.time.size()){
+   legendDisplayBar=SIZE_MAX;std::fill(legendValueBars.begin(),legendValueBars.end(),SIZE_MAX);
+  }
+  return changed || wasWaiting;
+ }
+ if(!rebuild)return false;
+ // A real bar can arrive before FIGMarketLive finishes its replacement scenarios.
+ size_t used=std::upper_bound(cachedProjection.time.begin(),cachedProjection.time.end(),data.time.back())-cachedProjection.time.begin();
+ auto trim=[used](auto& values){values.erase(values.begin(),values.begin()+used);};
+ for(auto values:{&cachedProjection.time,&cachedProjection.open,&cachedProjection.high,&cachedProjection.low,&cachedProjection.close,&cachedProjection.volume})trim(*values);
+ for(auto& study:cachedProjection.studies)trim(study.values);
+ usingPreviousProjection=!cachedProjection.time.empty();
+ if(usingPreviousProjection){projectionView=data;mergeDatabaseTail(projectionView,cachedProjection);}
+ else projectionView={};
+ return true;
+}
+bool applyLiveBars(const CsvData& incoming,const CsvData& tail={}){
     bool follow=options.panExtra>=0&&options.first+options.count>=data.time.size();double anchor=data.time[std::min(options.first,data.time.size()-1)];
     auto inspected=selectedBar();bool hadCrosshair=crossVisible;
     size_t changedFrom=incoming.time.empty()?data.time.size():static_cast<size_t>(std::lower_bound(data.time.begin(),data.time.end(),incoming.time.front())-data.time.begin());
@@ -37,12 +66,24 @@ void applyLiveBars(const CsvData& incoming){
      if(studies!=data.studies.size())restoreStudies(false);
      if(follow){options.first=data.time.size()>options.count?data.time.size()-options.count:0;options.panExtra=std::max(0.0,buffer-static_cast<double>(data.time.size()-oldSize));pendingExtra=options.panExtra;}
      else options.first=std::min(static_cast<size_t>(std::lower_bound(data.time.begin(),data.time.end(),anchor)-data.time.begin()),data.time.size()-1);
-     if(hadCrosshair&&inspected>=options.first&&inspected<options.first+std::min(options.count,data.time.size()-options.first)){pinnedCrossBar=inspected;}else {crossVisible=false;pinnedCrossBar=SIZE_MAX;}
+     setProjection(tail,true);
+     if(hadCrosshair&&inspected>=options.first&&inspected<displayedEnd()){pinnedCrossBar=inspected;}else {crossVisible=false;pinnedCrossBar=SIZE_MAX;}
      if(selectedBar()>=changedFrom){legendDisplayBar=SIZE_MAX;std::fill(legendValueBars.begin(),legendValueBars.end(),SIZE_MAX);}
      refreshFinancialData(true,changedFrom);backgroundCache=calculateBackground(data,backgroundRules);backgroundPreview=false;redraw();
      if(crossVisible&&!chartPanels.empty())crossPoint.x=chartLeft+chartPanels.front()->getAbsOffsetX()+chartPanels.front()->getXCoor(static_cast<double>((inspected-options.first)/renderedStride));if(signalReportWindow&&IsWindowVisible(signalReportWindow))refreshSignalReport();
+     return true;
     }
+    // Recalculate derived studies and invalidate displayed values on every completed refresh.
+    updateChannels(data);
+    legendDisplayBar=SIZE_MAX;std::fill(legendValueBars.begin(),legendValueBars.end(),SIZE_MAX);
+    refreshFinancialData(true,0);backgroundCache=calculateBackground(data,backgroundRules);backgroundPreview=false;
+    setProjection(tail,true);redraw();
+    if(signalReportWindow&&IsWindowVisible(signalReportWindow))refreshSignalReport();
+    return true;
 }
+std::shared_ptr<CsvData> pendingProjection;
+int polledMode=0;
+
 void liveTick(bool startPoll=true){
  if(loadingFile||dragging||zoomDragging||verticalDragging||panPending)return;
  try{
@@ -50,29 +91,43 @@ void liveTick(bool startPoll=true){
    if(liveRequest.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready)return;
    KillTimer(window,LiveResultTimer);auto incoming=liveRequest.get();
    if(liveMode&&pollGeneration==liveGeneration&&pollSource==currentFile&&pollConnection==preferences.databaseConnection){
-    bool reconnected=liveRetrying;liveRetrying=false;applyLiveBars(incoming);if(reconnected)SetWindowTextW(statusLabel,L"Live Mode connected; caught up to the latest available prices.");
+    bool reconnected=liveRetrying;liveRetrying=false;const CsvData empty;
+    const auto& tail=projectionMode && projectionMode==polledMode && pendingProjection?*pendingProjection:empty;
+    if(!applyLiveBars(incoming,tail) && setProjection(tail,false))redraw();
+    if(reconnected)SetWindowTextW(statusLabel,L"Live Mode connected; caught up to the latest available prices.");
    }
   }
   if(!liveMode||!databaseSource()){if(!liveRequest.valid())KillTimer(window,LiveTimer);return;}
   if(!startPoll)return;
   pollSource=currentFile;pollConnection=preferences.databaseConnection;pollGeneration=liveGeneration;
   int32_t id=std::stoi(currentFile.wstring().substr(9));int64_t from=static_cast<int64_t>(data.time.back());auto connection=pollConnection;
-  liveRequest=std::async(std::launch::async,[connection,id,from]{return databasePrices(connection,id,from,INT64_MAX,0,true);});
+  polledMode=projectionMode;
+  pendingProjection=std::make_shared<CsvData>();
+  liveRequest=std::async(std::launch::async,[connection,id,from,mode=polledMode,tail=pendingProjection]{
+   auto real=databasePrices(connection,id,from,INT64_MAX,0,true);
+   if(mode && !real.time.empty())*tail=databasePrices(connection,id,static_cast<int64_t>(real.time.back()),INT64_MAX,0,true,mode);
+   return real;
+  });
   SetTimer(window,LiveResultTimer,100,nullptr);
  }catch(const std::exception& e){if(pollGeneration!=liveGeneration||pollSource!=currentFile||!liveMode)return;liveRetrying=true;auto message=L"Live Mode reconnecting (automatic retry): "+fromUtf8(e.what());SetWindowTextW(statusLabel,message.c_str());}
 }
 void loadDatabaseCollection(int32_t id,bool refresh=false){
+ bool resumeLive=refresh && liveMode;
  stopLiveMode();
  auto totalStart=DatabaseClock::now();
  {
   LoadingIndicator indicator(L"Reading all database history and studies...");
   auto connection=preferences.databaseConnection;auto limit=databaseHistoryLimit;
   auto loaded=loadingTask([connection,id,limit]{return databasePrices(connection,id,INT64_MIN,INT64_MAX,limit);});
+  CsvData tail;
+  if(refresh && projectionMode)tail=loadingTask([&]{return databasePrices(connection,id,static_cast<int64_t>(loaded.time.back()),INT64_MAX,0,true,projectionMode);});
   auto chartStart=DatabaseClock::now();auto first=options.first;
   double anchor=data.time.empty()?0:data.time[std::min(first,data.time.size()-1)];bool atEnd=first+options.count>=data.time.size();auto active=options.activeStudy;
   saveStudies();data=std::move(loaded);currentFile=L"database:"+std::to_wstring(id)+L":"+std::to_wstring(limit);crossVisible=false;options.panExtra=0;pendingExtra=0;restoreStudies(!refresh);
   if(refresh&&!atEnd){auto position=std::lower_bound(data.time.begin(),data.time.end(),anchor);options.first=std::min(size_t(position-data.time.begin()),data.time.size()-1);}else options.first=data.time.size()>options.count?data.time.size()-options.count:0;
-  if(refresh)options.activeStudy=active;
+  if(refresh){options.activeStudy=active;setProjection(tail,true);}
+  else {projectionMode=0;projectionView={};cachedProjection={};}
+  restoreLiveMode(resumeLive);
   backgroundPreview=false;refreshLoadedCalculations(indicator);if(financialWindow)fillFinancialControls();redraw();SetWindowTextW(window,(L"FIGCharts - Study collection "+std::to_wstring(id)).c_str());if(!testing&&preferences.legend)showLegend();
   lastDatabasePerformance.chart=databaseSeconds(chartStart);lastDatabasePerformance.chartMeasured=true;
  }
@@ -105,8 +160,9 @@ void saveAppPreferences() {
     catch (const std::exception&) { if (statusLabel) SetWindowTextW(statusLabel, L"Preferences applied but could not be saved."); }
 }
 void applyTheme() {
+    themeDetails();
     themeMenu(GetMenu(window));DrawMenuBar(window);
-    for (auto top : {window, legendWindow, gotoWindow, settingsWindow, databasePicker, studyPicker, financialWindow, backgroundWindow, signalReportWindow}) if (top) {
+    for (auto top : {window, legendWindow, gotoWindow, settingsWindow, databasePicker, studyPicker, financialWindow, backgroundWindow, signalReportWindow, studyLineWindow}) if (top) {
         themeTitleBar(top);
         // Keep native chart scrolling out of the custom scrollbar paint/input path.
         if(top!=window)themedScroll::attach(top);
@@ -151,8 +207,11 @@ HMENU buildMenu() {
     auto edit = section(L"&Edit"); item(edit, AddStudiesMenu, L"Add &Legend..."); item(edit, AddFinancial, L"Add &Financial Legend..."); item(edit, BackgroundRulesMenu, L"Background color rules..."); item(edit, CopyImage, L"&Copy chart image"); AppendMenu(edit, MF_SEPARATOR, 0, nullptr); item(edit, Settings, L"&Settings...");
     auto view = section(L"&View"); item(view, ZoomIn, L"Zoom &in"); item(view, ZoomOut, L"Zoom &out"); item(view, ZoomAll, L"Zoom &all");
     AppendMenu(view, MF_SEPARATOR, 0, nullptr);
-    item(view, Latest, L"Go to &end"); item(view, Goto, L"Go to date/time..."); item(view, PreviousSignal, L"Go to Previous Signal"); item(view, NextSignal, L"Go to Next Signal"); AppendMenu(view, MF_SEPARATOR, 0, nullptr); item(view, EnableLegend, L"Enable legend"); item(view, DisableLegend, L"Disable legend");
+    item(view, Latest, L"Go to &end"); item(view, Goto, L"Go to date/time...\tCtrl+G"); item(view, PreviousSignal, L"Go to Previous Signal"); item(view, NextSignal, L"Go to Next Signal"); AppendMenu(view, MF_SEPARATOR, 0, nullptr); item(view, EnableLegend, L"Enable legend"); item(view, DisableLegend, L"Disable legend");
+    item(view,PropertiesDialogCommand,L"Study Properties");
     item(view, SignalReport, L"Signal performance report...");item(view,DatabasePerformance,L"Database load performance...");item(view,LiveMode,L"Live Mode");
+    auto projected=CreatePopupMenu();AppendMenuW(view,MF_POPUP,reinterpret_cast<UINT_PTR>(projected),L"Projected prices and studies");
+    for(int i=0;i<5;++i)item(projected,ProjectionFirst+i,projectionLabels[i]);
     auto help = section(L"&Help"); item(help, About, L"&About FIGCharts"); return menu;
 }
 std::wstring controlText(HWND parent, int id) {
@@ -186,7 +245,7 @@ LRESULT CALLBACK settingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (id == ApplyPreferences || id == IDOK) {
                 auto intervalText=controlText(hwnd,LivePollInterval);if(intervalText.empty()||intervalText.size()>5||intervalText.find_first_not_of(L"0123456789")!=std::wstring::npos)throw std::runtime_error("Polling interval must be a whole number from 1 to 86400 seconds.");
                 int interval=std::stoi(intervalText);if(interval<1||interval>86400)throw std::runtime_error("Polling interval must be from 1 to 86400 seconds.");
-                preferences.livePollSeconds=interval;preferences.extendPricesAndStudies=SendDlgItemMessage(hwnd,ExtendPricesAndStudies,BM_GETCHECK,0,0)==BST_CHECKED;
+                preferences.livePollSeconds=interval;
                 if(liveMode)SetTimer(window,LiveTimer,livePollingMilliseconds(),nullptr);
                 preferences.databaseConnection=databaseDraftConnection;
                 preferences.showDatabasePerformance=SendDlgItemMessage(hwnd,ShowDatabasePerformance,BM_GETCHECK,0,0)==BST_CHECKED;
@@ -212,7 +271,10 @@ LRESULT CALLBACK settingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 void showSettings(bool focusTitle = false) {
     if (!settingsWindow) {
         WNDCLASSW wc{}; wc.lpfnWndProc = settingsProc; wc.hInstance = GetModuleHandle(nullptr); wc.lpszClassName = L"FIGChartsSettings"; wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hbrBackground = appBackground(); RegisterClassW(&wc);
-        settingsWindow = CreateWindowExW(WS_EX_DLGMODALFRAME, wc.lpszClassName, L"FIGCharts - Settings", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 700, 455, window, nullptr, wc.hInstance, nullptr);
+        constexpr DWORD settingsStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+        RECT bounds{0, 0, 684, 415};
+        AdjustWindowRectEx(&bounds, settingsStyle, FALSE, WS_EX_DLGMODALFRAME);
+        settingsWindow = CreateWindowExW(WS_EX_DLGMODALFRAME, wc.lpszClassName, L"FIGCharts - Settings", settingsStyle, CW_USEDEFAULT, CW_USEDEFAULT, bounds.right - bounds.left, bounds.bottom - bounds.top, window, nullptr, wc.hInstance, nullptr);
         auto child = [&](const wchar_t* type, const wchar_t* label, int id, int x, int y, int w, int h, DWORD style = 0) {
             auto c = CreateWindowW(type, label, WS_CHILD | WS_VISIBLE | style, x, y+40, w, h, settingsWindow, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
             SendMessage(c, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);if(id!=ApplyPreferences&&id!=ClosePreferences)generalSettings.push_back(c);return c;
@@ -246,13 +308,13 @@ void showSettings(bool focusTitle = false) {
         start=generalSettings.size();
         child(L"STATIC",L"Polling interval (seconds)",0,20,25,230,24);child(L"EDIT",L"1",LivePollInterval,260,20,110,28,WS_BORDER|ES_NUMBER|ES_AUTOHSCROLL|WS_TABSTOP);
         child(L"STATIC",L"Whole seconds, from 1 to 86400. Default: 1 second.",0,20,65,625,26);
-        child(L"BUTTON",L"Extend Prices and Studies",ExtendPricesAndStudies,20,110,400,26,BS_AUTOCHECKBOX|WS_TABSTOP);
-        child(L"STATIC",L"Reserved for future use. This flag is saved but does not change chart behavior yet.",0,20,150,625,45);
+        
+        child(L"STATIC",L"Choose a scenario under View > Projected prices and studies. Off is the default.",0,20,150,625,45);
         liveSettings.assign(generalSettings.begin()+start,generalSettings.end());generalSettings.resize(start);
         child(L"BUTTON", L"Apply settings", ApplyPreferences, 395, 325, 120, 30, BS_DEFPUSHBUTTON | WS_TABSTOP);
         child(L"BUTTON", L"Close", ClosePreferences, 525, 325, 120, 30, WS_TABSTOP);
     }
-    SetDlgItemTextW(settingsWindow,LivePollInterval,std::to_wstring(preferences.livePollSeconds).c_str());SendDlgItemMessage(settingsWindow,ExtendPricesAndStudies,BM_SETCHECK,preferences.extendPricesAndStudies?BST_CHECKED:BST_UNCHECKED,0);
+    SetDlgItemTextW(settingsWindow,LivePollInterval,std::to_wstring(preferences.livePollSeconds).c_str());
     SendDlgItemMessage(settingsWindow,ShowDatabasePerformance,BM_SETCHECK,preferences.showDatabasePerformance?BST_CHECKED:BST_UNCHECKED,0);
     populatingDatabaseSettings=true;databaseDraftConnection=preferences.databaseConnection;auto fields=odbcFields(databaseDraftConnection);
     SetDlgItemTextW(settingsWindow,DatabaseDsn,fields.contains(L"DSN")?fields[L"DSN"].c_str():L"FIGAutoTrader");
@@ -271,13 +333,14 @@ void showSettings(bool focusTitle = false) {
     SendDlgItemMessage(settingsWindow, ShowLegendSetting, BM_SETCHECK, preferences.legend ? BST_CHECKED : BST_UNCHECKED, 0);
     SetDlgItemTextW(settingsWindow, ChartTitle, fromUtf8(preferences.title).c_str());
     applyTheme();
-    if (!testing) { ShowWindow(settingsWindow, SW_SHOW); SetForegroundWindow(settingsWindow); SetFocus(GetDlgItem(settingsWindow, focusTitle ? ChartTitle : DefaultType)); }
+    if (!testing && !restoringWorkspace) { ShowWindow(settingsWindow, SW_SHOW); SetForegroundWindow(settingsWindow); SetFocus(GetDlgItem(settingsWindow, focusTitle ? ChartTitle : DefaultType)); }
 }
 void goToSignal(size_t target) {
     if(target>=data.time.size())return;
     options.panExtra=0;pendingExtra=0;
     if(renderedStride>1) options.count=std::min(size_t(200),data.time.size());
     size_t visible=std::min(options.count,data.time.size());options.first=std::min(target>visible/2?target-visible/2:0,data.time.size()-visible);
+    pinnedCrossBar=target;
     signalNavigationBar=target;signalNavigationFirst=options.first;signalNavigationCount=options.count;crossVisible=false;redraw();
     if(!chartPanels.empty()) {auto p=chartPanels.front();auto r=panelRect(p);crossPoint={chartLeft+p->getAbsOffsetX()+p->getXCoor(static_cast<double>((target-options.first)/renderedStride)),(r.top+r.bottom)/2};crossVisible=true;}
     updateLegend();invalidateChart();
@@ -313,12 +376,19 @@ HGLOBAL chartClipboardDib() {
     return memory;
 }
 bool menuCommand(int id) {
-    if(id>=RecentWorkspaceFirst&&id<RecentWorkspaceFirst+10){auto index=static_cast<size_t>(id-RecentWorkspaceFirst);if(index<recentWorkspaces.size()){auto path=recentWorkspaces[index];if(confirmWorkspaceSave())loadWorkspace(path);}return true;}
+    if(id>=ProjectionFirst && id<ProjectionFirst+5){
+        if(!databaseSource())return true;
+        int mode=id-ProjectionFirst;
+        CsvData tail;
+        if(mode)tail=loadingTask([&]{return databasePrices(preferences.databaseConnection,std::stoi(currentFile.wstring().substr(9)),static_cast<int64_t>(data.time.back()),INT64_MAX,0,true,mode);});
+        projectionMode=mode;cachedProjection={};projectionView={};usingPreviousProjection=false;setProjection(tail,true);redraw();return true;
+    }
+    if(id>=RecentWorkspaceFirst&&id<RecentWorkspaceFirst+10){auto index=static_cast<size_t>(id-RecentWorkspaceFirst);if(index<recentWorkspaces.size()){auto path=recentWorkspaces[index];if(confirmWorkspaceSave())loadWorkspaceOrNew(path);}return true;}
     if(id==ZoomAll || id==ZoomIn || id==ZoomOut || id==Latest){options.panExtra=0;pendingExtra=0;}
     switch (id) {
     case SignalReport: showSignalReport(); return true;
     case NewWorkspaceMenu: if(confirmWorkspaceSave())newWorkspace();return true;
-    case LoadWorkspaceMenu: {if(!confirmWorkspaceSave())return true;auto path=chooseWorkspace(false);if(!path.empty())loadWorkspace(path);return true;}
+    case LoadWorkspaceMenu: {if(!confirmWorkspaceSave())return true;auto path=chooseWorkspace(false);if(!path.empty())loadWorkspaceOrNew(path);return true;}
     case SaveWorkspaceMenu: saveWorkspace();return true;
     case SaveWorkspaceAsMenu: saveWorkspace(true);return true;
     case NextSignal: navigateSignal(true); return true;
@@ -329,7 +399,7 @@ bool menuCommand(int id) {
     case OpenDatabase: showDatabase();return true;
     case Refresh: if(currentFile.wstring().starts_with(L"database:")){auto source=currentFile.wstring();databaseHistoryLimit=0;loadDatabaseCollection(std::stoi(source.substr(9)),true);return true;} if (!currentFile.empty()) { auto first = options.first;auto active=options.activeStudy;saveStudies(); load(currentFile,false);options.activeStudy=active; options.first = std::min(first, data.time.size() > options.count ? data.time.size() - options.count : 0); redraw(); } return true;
     case ExitApp: SendMessage(window, WM_CLOSE, 0, 0); return true;
-    case About: MessageBoxW(window, L"FIGCharts\nFinancial charts for FIGSignalCpp reports\n\nCSV and FIGDATA v1 support\nPowered by ChartDirector", L"About FIGCharts", MB_OK); return true;
+    case About: MessageBoxW(window, L"FIGCharts\nFinancial charts for FIGSignalCpp reports\n\nCSV and FIGDATA v1/v2 support\nTyped JSON per-bar details\nPowered by ChartDirector", L"About FIGCharts", MB_OK); return true;
     case Settings: showSettings(); return true;
     case AddTitle: showSettings(true); return true;
     case BackgroundRulesMenu: showBackgroundRules(); return true;
@@ -337,6 +407,9 @@ bool menuCommand(int id) {
     case AddStudiesMenu: showLegend(); return true;
     case EditSelected: showLegend(); SetForegroundWindow(legendWindow); SetFocus(legendStudies); if (legendSelection() >= 0) beginCellEdit(legendSelection(), LineColumn); return true;
     case ZoomAll: if (!data.time.empty()) { options.first = 0; options.count = data.time.size(); crossVisible = false; redraw(); } return true;
+    case IncreasePriceWidth: options.priceWidth=std::min(6,options.priceWidth+1);redraw();return true;
+    case DecreasePriceWidth: options.priceWidth=std::max(1,options.priceWidth-1);redraw();return true;
+    case PropertiesDialogCommand: setDetailsEnabled(!detailsEnabled);return true;
     case EnableLegend: showLegend(); return true;
     case DisableLegend: if (legendWindow) ShowWindow(legendWindow, SW_HIDE); preferences.legend = false; saveAppPreferences(); return true;
     case CopyImage: {
@@ -349,5 +422,10 @@ bool menuCommand(int id) {
     }
     return false;
 }
+
+
+
+
+
 
 

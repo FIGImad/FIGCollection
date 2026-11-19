@@ -1,0 +1,2411 @@
+const SHORT_PARAMETERS = {
+    "Tag": "MT",
+    "Direction": "SHORT",
+    "Interval": "5 min",
+    "BBTrend": {
+        "EnableEntry": false,
+        "EnableExit": false,
+        "ConfirmationBars_Entry": 4,
+        "ConfirmationBars_Exit": 1,
+        "Length": 26,
+        "StdDevMultiplier": 1.5299686410641304,
+        "Threshold": 0.3555236875927812
+    },
+    "DonchianBreakout": {
+        "EnableEntry": true,
+        "EnableExit": true,
+        "ConfirmationBars_Entry": 1,
+        "ConfirmationBars_Exit": 5,
+        "Length_Entry": 58,
+        "Length_Exit": 53,
+        "UseDynamicExitLength": true,
+        "ExitATRLength": 38,
+        "ExitATRReferenceLength": 143,
+        "MinExitLength": 6,
+        "MaxExitLength": 55
+    },
+    "ADXTrend": {
+        "EnableEntry": true,
+        "EnableExit": true,
+        "RequireEntryAdxBiasChange": true,
+        "Length": 28,
+        "Smoothing": 7,
+        "ConfirmationBars_Entry": 4,
+        "ConfirmationBars_Exit": 1,
+        "EntryBiasThreshold": -7.665659181667433,
+        "ExitBiasThreshold": -8.29670246026377,
+        "UseDynamicExitBiasThreshold": true,
+        "BiasDelta": 16,
+        "BiasDeltaMode": "Linear",
+        "BiasDeltaReference": "ExtremeBias",
+        "BiasDeltaPoints": [
+            {
+                "Bias": -30.1,
+                "Delta": 39.0
+            },
+            {
+                "Bias": -15.0,
+                "Delta": 3.9
+            }
+        ],
+        "ClampBiasDelta": true
+    },
+    "UseEntryEMA": true,
+    "EntryEMALength": 13,
+    "EntryEMASlopeLookback": 20,
+    "EarlyBreakoutFailureTrend": {
+        "MaxBarsAfterEntry": 13,
+        "ATRLength": 5,
+        "BreakoutBufferATR": 1.8356828555310407,
+        "MaxFavorableProgressATR": 3.7626050000483646,
+        "ConfirmationBars_Exit": 1,
+        "EnableExit": true
+    },
+    "ExtensionReboundTrend": {
+        "EnableEntry": true,
+        "EnableExit": true,
+        "ATRLength": 40,
+        "LookbackBars": 2,
+        "EntryMaxExtensionATR": 7.223344031507801,
+        "ExitMinEntryExtensionATR": 3.492491459196024,
+        "ReboundATR": 3.023670864107046,
+        "MaxBarsAfterEntry": 13,
+        "ConfirmationBars_Entry": 1,
+        "ConfirmationBars_Exit": 2
+    }
+};
+// Chart runtime state and calculation utilities. Studies and trading classes remain separate.
+class MarketTrendEfs {
+    static get instance() {
+        if (!this._instance) this._instance = new MarketTrendEfs();
+        return this._instance;
+    }
+
+    static pushWindow(w, value, length) {
+        if (w.length === length)
+            w.shift();
+        w.push(value);
+    }
+
+    static sum(w) {
+        return w.reduce((a, b) => a + b, 0);
+    }
+
+    static extrema(w, high) {
+        return w.reduce((a, b) => high ? Math.max(a, b) : Math.min(a, b));
+    }
+
+    static priceSource(b, source) {
+        switch (source) {
+            case 'open':
+            case 'close':
+            case 'high':
+            case 'low':
+                return b[source];
+            case 'hl2':
+                return (b.high + b.low) / 2;
+            case 'hlc3':
+                return (b.high + b.low + b.close) / 3;
+            case 'ohlc4':
+                return (b.open + b.high + b.low + b.close) / 4;
+            default:
+                throw new Error('Unknown price source: ' + source);
+        }
+    }
+
+    static get TREND_TYPES() {
+        return {
+            SpikeTrend: Study_SpikeTrend,
+            ProfitGivebackTrend: Study_ProfitGivebackTrend,
+            ATRTrailingTrend: Study_ATRTrailingTrend,
+            BBTrend: Study_BBTrend,
+            DonchianBreakout: Study_DonchianBreakout,
+            PriceTrend: Study_PriceTrend,
+            RSITrend: Study_RSITrend,
+            ADXTrend: Study_ADXTrend,
+            TSITrend: Study_TSITrend,
+            SlopeTrend: Study_SlopeTrend,
+            RefLineTrend: Study_RefLineTrend,
+            EarlyBreakoutFailureTrend: Study_EarlyBreakoutFailureTrend,
+            PriceLossBrakeTrend: Study_PriceLossBrakeTrend,
+            BBTraversalExitTrend: Study_BBTraversalExitTrend,
+            ExtensionReboundTrend: Study_ExtensionReboundTrend
+        };
+    }
+
+    static copyState(v) {
+        if (v === null || typeof v !== 'object')
+            return v;
+        if (Array.isArray(v))
+            return v.map(MarketTrendEfs.copyState);
+        const result = Object.create(Object.getPrototypeOf(v));
+        for (const k of Object.keys(v))
+            result[k] = MarketTrendEfs.copyState(v[k]);
+        return result;
+    }
+
+    constructor() {
+        this.fpArray = [];
+        this.studyCol = null;
+        this.engine = null;
+        this.cClose = this.cHigh = this.cLow = undefined;
+        this.pClose = this.pHigh = this.pLow = undefined;
+        this.legendKeys = null;
+        this.legendColors = null;
+        this.legendOutputs = null;
+        this.trendTag = '';
+        this.outputVariables = MarketTrendEfs.OUTPUT_VARIABLES;
+    }
+
+    // Select/order outputs and set their colors here. Set enabled: false to hide.
+    // {Tag} expands to the configured Trend tag. Missing values return null.
+    // isText: true (default) returns strings for cursor-only values. false plots numbers.
+    // Overlay defaults: plotType: PLOTTYPE_LINE, lineThickness: 1, plotStyle: PS_SOLID.
+    // Types: PLOTTYPE_LINE, PLOTTYPE_FLATLINES, PLOTTYPE_DOT, PLOTTYPE_SQUAREWAVE, PLOTTYPE_HISTOGRAM.
+    // Styles: PS_SOLID, PS_DOT, PS_DASH, PS_DASHDOT, PS_DASHDOTDOT.
+    static get OUTPUT_VARIABLES() {
+        const finColor = Color.RGB(255, 133, 133);
+
+        return [
+            { key: 'NAV', color: finColor, enabled: true, isText: true },
+            { key: 'NAVMax', color: finColor, enabled: false, isText: true },
+            { key: 'NAVDrawDown', color: finColor, enabled: true, isText: true },
+            { key: 'MaxDrawDown', color: finColor, enabled: true, isText: true },
+            { key: 'NetOpenPL', color: finColor, enabled: true, isText: true },
+            { key: 'NetClosePL', color: finColor, enabled: true, isText: true },
+            { key: 'Net', color: finColor, enabled: true, isText: true },
+            { key: 'NetPOS', color: finColor, enabled: false, isText: true },
+
+            { key: 'MT_SIDE', color: Color.white, isText: true },
+            { key: 'MT_SIGNAL', color: Color.white, isText: true },
+            { key: 'MT_Trigger', color: Color.white, isText: true },
+            { key: '{Tag}_TREND', color: Color.white, isText: true },
+            { key: '{Tag}_BB_UPPER', color: Color.green, enabled: false, isText: false, plotType: PLOTTYPE_LINE, lineThickness: 2, plotStyle: PS_SOLID },
+            { key: '{Tag}_BB_LOWER', color: Color.red, enabled: false, isText: false, plotType: PLOTTYPE_LINE, lineThickness: 2, plotStyle: PS_SOLID },
+            // { key: '{Tag}_PRICEMAENTRY', color: Color.white, enabled: false, isText: false, plotType: PLOTTYPE_LINE, lineThickness: 2, plotStyle: PS_SOLID },
+            // { key: '{Tag}_PRICEMAEXIT', color: Color.white, enabled: false, isText: false, plotType: PLOTTYPE_LINE, lineThickness: 2, plotStyle: PS_SOLID },
+            // { key: '{Tag}_ATRTRAILINGSTOP', color: Color.red, enabled: false, isText: false, plotType: PLOTTYPE_LINE, lineThickness: 2, plotStyle: PS_SOLID },
+            // { key: '{Tag}_GIVEBACKSTOP', color: Color.red, enabled: false, isText: false, plotType: PLOTTYPE_LINE, lineThickness: 2, plotStyle: PS_SOLID },
+            // { key: '{Tag}_RSI', color: Color.white, enabled: false, isText: true },
+            // { key: '{Tag}_ADX', color: Color.white, enabled: false, isText: true },
+            // { key: '{Tag}_ADXBIAS', color: Color.white, enabled: true, isText: true },
+            // { key: '{Tag}_ADXEXTREMEBIAS', color: Color.RGB(0, 200, 255), enabled: true, isText: true },
+            // { key: '{Tag}_ADXEXITBIASTHRESHOLD', color: Color.RGB(255, 200, 0), enabled: true, isText: true },
+            { key: '{Tag}_TSI', color: Color.white, enabled: false, isText: true },
+        ];
+    }
+
+    preMain() {
+        setPriceStudy(true);
+        setStudyTitle('MarketTrend');
+        setColorPriceBars(true);
+        this.fpArray[0] = new FunctionParameter('ParametersJSON', FunctionParameter.STRING);
+        this.fpArray[0].setName('MarketTrend parameters (JSON)');
+        this.fpArray[0].setDefault(JSON.stringify(MarketTrendParameters.DEFAULT_PARAMETERS));
+        askForInput();
+    }
+
+    main(ParametersJSON) {
+        if (this.studyCol === null) {
+            const config = MarketTrendParameters.ParseParameters(ParametersJSON);
+            this.trendTag = config.Trend.Tag;
+            const interval = String(getInterval());
+            const chartSeconds = /^\d+$/.test(interval) ? Number(interval) * 60 : interval === 'D' ? 86400 : 0;
+            this.studyCol = new StudyCollection(config, chartSeconds);
+            this.engine = new TradeEngine(15000000, 20, 1.6, 'MarketTrend_V1.csv', true, false);
+            const strategy = new StrategyMT(this.studyCol, 0, 1, this.engine.aum, this.engine.multiplier, this);
+            strategy.canReinvestAUM = this.engine.canReinvestAUM;
+            this.engine.strategies.push(strategy);
+        }
+        this.cClose = close(0);
+        this.cHigh = high(0);
+        this.cLow = low(0);
+        this.pClose = close(-1);
+        this.pHigh = high(-1);
+        this.pLow = low(-1);
+        const b = {time: rawtime(0), open: open(0), high: this.cHigh, low: this.cLow, close: this.cClose};
+        const row = this.studyCol.Calc(b);
+        if (b.time >= new Date(2016, 11, 1).getTime() / 1000)
+            this.engine.ProcessOrder();
+        setPriceBarColor(row.MT_SIDE > 0 ? Color.green : row.MT_SIDE < 0 ? Color.red : Color.white);
+        return this.CompileDataArray(row);
+    }
+
+    CompileDataArray(row) {
+        const stats = this.engine && this.engine.IsStarted ? this.engine.GetAllOutputData(this.engine.IsCompactMode) : {};
+        const selected = [], seen = new Set();
+        for (const output of this.outputVariables) {
+            if (output.enabled === false) continue;
+            const key = output.key.replace(/\{Tag\}/g, this.trendTag);
+            if (key === 'MT_StudyDetails' || seen.has(key)) continue;
+            seen.add(key);
+            selected.push({
+                key, color: output.color == null ? Color.white : output.color,
+                isText: output.isText !== false,
+                plotType: output.plotType == null ? PLOTTYPE_LINE : output.plotType,
+                lineThickness: output.lineThickness == null ? 1 : output.lineThickness,
+                plotStyle: output.plotStyle == null ? PS_SOLID : output.plotStyle
+            });
+        }
+        const keys = selected.map(output => output.key);
+        const colors = selected.map(output => output.color);
+        if (!this.legendKeys || keys.length !== this.legendKeys.length ||
+            selected.some((output, i) => !this.legendOutputs ||
+                Object.keys(output).some(key => output[key] !== this.legendOutputs[i][key]))) {
+            this.legendKeys = keys;
+            this.legendColors = colors;
+            this.legendOutputs = selected;
+            keys.forEach((k, i) => {
+                setCursorLabelName(k, i);
+                setDefaultBarFgColor(colors[i], i);
+                const output = selected[i];
+                setPlotType(output.isText ? PLOTTYPE_FLATLINES : output.plotType, i);
+                setDefaultBarThickness(output.lineThickness, i);
+                setDefaultBarStyle(output.plotStyle, i);
+            });
+        }
+        return selected.map(output => {
+            const k = output.key;
+            const v = MarketTrendParameters.own(row, k) ? row[k] : stats[k] && stats[k].enable !== false ? stats[k].value : null;
+            if (v == null)
+                return null;
+            if (!output.isText) {
+                const value = typeof v === 'number' || (typeof v === 'string' && v.trim() !== '') ? Number(v) : NaN;
+                return Number.isFinite(value) ? value : null;
+            }
+            return typeof v === 'object' ? JSON.stringify(v) : String(v);
+        });
+    }
+
+    postMain() {
+        if (this.engine)
+            this.engine.CloseDataFile();
+        this.engine = null;
+        this.studyCol = null;
+        this.legendKeys = null;
+        this.legendColors = null;
+        this.legendOutputs = null;
+    }
+}
+
+// Parameter defaults, parsing, normalization and validation. No chart runtime is required.
+class MarketTrendParameters {
+    static get DEFAULT_PARAMETERS() {
+        return SHORT_PARAMETERS;
+    }
+
+    static own(o, key) {
+        return Object.prototype.hasOwnProperty.call(o, key);
+    }
+
+    static object(o) {
+        return o !== null && typeof o === 'object' && !Array.isArray(o);
+    }
+
+    static number(o, key, fallback) {
+        if (o[key] == null)
+            return fallback;
+        const v = o[key];
+        if ((typeof v !== 'number' && typeof v !== 'string') || String(v).trim() === '' || !Number.isFinite(Number(v)))
+            throw new Error('Invalid number for ' + key);
+        return Number(v);
+    }
+
+    static period(o, key, fallback, min = 1) {
+        const v = MarketTrendParameters.number(o, key, fallback);
+        if (!Number.isInteger(v) || v < min)
+            throw new Error('Invalid period for ' + key);
+        return v;
+    }
+
+    static flag(o, key, fallback = false) {
+        if (!MarketTrendParameters.own(o, key))
+            return fallback;
+        if (typeof o[key] !== 'boolean')
+            throw new Error(key + ' requires true or false');
+        return o[key];
+    }
+
+    static seconds(interval) {
+        if (interval === null)
+            return 0;
+        const m = /^\s*(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)\s*$/i.exec(interval);
+        if (!m || +m[1] < 1)
+            throw new Error('Invalid trend interval: ' + interval);
+        return +m[1] * ({m: 60, h: 3600, d: 86400})[m[2][0].toLowerCase()];
+    }
+
+    static canonicalKeys(obj, names) {
+        if (!MarketTrendParameters.object(obj))
+            return;
+        const lookup = Object.create(null);
+        for (const name of names)
+            lookup[name.toLowerCase()] = name;
+        for (const key of Object.keys(obj)) {
+            const canonical = lookup[key.toLowerCase()];
+            if (!canonical || canonical === key)
+                continue;
+            if (MarketTrendParameters.own(obj, canonical))
+                throw new Error('Duplicate parameter ' + canonical);
+            obj[canonical] = obj[key];
+            delete obj[key];
+        }
+    }
+
+    static normalizeParameters(p) {
+        if (!MarketTrendParameters.object(p))
+            return;
+        MarketTrendParameters.canonicalKeys(p, ['Trend', 'StudyDetailsEveryBar']);
+        if (!MarketTrendParameters.own(p, 'Trend')) { const g = Object.assign({}, p); for (const k of Object.keys(p)) delete p[k]; p.Trend = g; p.StudyDetailsEveryBar = g.StudyDetailsEveryBar || false; }
+        const root = ['Trend', 'StudyDetailsEveryBar'];
+        MarketTrendParameters.canonicalKeys(p, root);
+        for (const k of Object.keys(p))
+            if (root.indexOf(k) < 0)
+                throw new Error('Unknown MarketTrend parameter ' + k);
+        const common = [
+            'Enable', 'EnableEntry', 'EnableExit', 'ConfirmationBars', 'ConfirmationBars_Entry',
+            'ConfirmationBars_Exit'
+        ];
+        const fields = MarketTrendParameters.INDICATOR_FIELDS;
+        if (MarketTrendParameters.object(p.Trend))
+            for (const g of [p.Trend]) {
+                if (!MarketTrendParameters.object(g))
+                    throw new Error('Each Trend must be an object');
+                const allowed = ['Tag', 'Direction', 'Interval', 'UseEntryEMA', 'EntryEMALength', 'EntryEMASlopeLookback', 'StudyDetailsEveryBar'].concat(Object.keys(fields));
+                MarketTrendParameters.canonicalKeys(g, allowed);
+                for (const k of Object.keys(g)) if (!allowed.includes(k)) throw new Error('Unknown Trend parameter ' + k);
+                MarketTrendParameters.flag(g, 'UseEntryEMA'); MarketTrendParameters.period(g, 'EntryEMALength', 5); MarketTrendParameters.period(g, 'EntryEMASlopeLookback', 2, 0);
+                for (const name of Object.keys(fields))
+                    MarketTrendParameters.canonicalKeys(g[name], common.concat(fields[name]));
+                if (g.ADXTrend && Array.isArray(g.ADXTrend.BiasDeltaPoints))
+                    for (const point of g.ADXTrend.BiasDeltaPoints) MarketTrendParameters.canonicalKeys(point, ['Bias','Delta']);
+                if (g.ADXTrend) MarketTrendParameters.biasDeltaSettings(g.ADXTrend);
+                if (g.SlopeTrend && Array.isArray(g.SlopeTrend.SlopeTrendMALabels))
+                    for (const label of g.SlopeTrend.SlopeTrendMALabels)
+                        MarketTrendParameters.canonicalKeys(label, ['N', 'Label']);
+            }
+
+    }
+
+    static biasDeltaSettings(o) {
+        const mode = o.BiasDeltaMode == null ? 'Constant' : o.BiasDeltaMode;
+        if (mode !== 'Constant' && mode !== 'Linear') throw new Error('BiasDeltaMode must be Constant or Linear');
+        if (o.BiasDeltaReference != null && o.BiasDeltaReference !== 'ExtremeBias') throw new Error('BiasDeltaReference must be ExtremeBias');
+        const settings = {mode, constant: MarketTrendParameters.number(o, 'BiasDelta', 4), clamp: MarketTrendParameters.flag(o, 'ClampBiasDelta', true)};
+        if (mode === 'Constant') return settings;
+        if (!Array.isArray(o.BiasDeltaPoints) || o.BiasDeltaPoints.length !== 2) throw new Error('Linear BiasDelta requires exactly two BiasDeltaPoints');
+        settings.points = o.BiasDeltaPoints.map(p => {
+            if (!MarketTrendParameters.object(p) || p.Bias == null || p.Delta == null) throw new Error('BiasDeltaPoints require Bias and Delta');
+            const bias = MarketTrendParameters.number(p, 'Bias', 0), delta = MarketTrendParameters.number(p, 'Delta', 0);
+            if (bias < -100 || bias > 100) throw new Error('BiasDeltaPoints biases require -100..100');
+            return {bias, delta};
+        });
+        if (settings.points[0].bias === settings.points[1].bias) throw new Error('BiasDeltaPoints biases must be distinct');
+        return settings;
+    }
+
+    static ParseParameters(text) {
+        if (text == null || (typeof text === 'string' && !text.trim()))
+            text = JSON.stringify(MarketTrendParameters.DEFAULT_PARAMETERS);
+        if (typeof text !== 'string')
+            throw new Error('MarketTrend ParametersJSON must be a JSON string.');
+        // Accept the same line and block comments as the native parameter reader. Preserve quoted strings.
+        const json = text.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, v => v[0] === '"' ? v : ' ');
+        let p;
+        try {
+            p = JSON.parse(json);
+        } catch (e) {
+            throw new Error('Invalid MarketTrend JSON: ' + e.message);
+        }
+        MarketTrendParameters.normalizeParameters(p);
+        if (!MarketTrendParameters.object(p) || !MarketTrendParameters.object(p.Trend))
+            throw new Error('MarketTrend requires exactly one Trend object.');
+        MarketTrendParameters.flag(p, 'StudyDetailsEveryBar');
+        const tags = Object.create(null), seen = Object.create(null);
+        for (const g of [p.Trend]) {
+            if (!MarketTrendParameters.object(g) || !/^[A-Za-z][A-Za-z0-9_]*$/.test(g.Tag || '') || MarketTrendParameters.own(seen, g.Tag.toLowerCase()))
+                throw new Error('Invalid or duplicate trend tag');
+            if (g.Direction !== 'LONG' && g.Direction !== 'SHORT')
+                throw new Error('Invalid direction for ' + g.Tag);
+            tags[g.Tag] = g.Direction;
+            seen[g.Tag.toLowerCase()] = true;
+            MarketTrendParameters.seconds(MarketTrendParameters.own(g, 'Interval') ? g.Interval : '1 hour');
+            for (const name of Object.keys(MarketTrendParameters.INDICATOR_FIELDS)) {
+                if (!MarketTrendParameters.own(g, name))
+                    continue;
+                if (!MarketTrendParameters.object(g[name]))
+                    throw new Error(g.Tag + '.' + name + ' must be an object');
+                const f = g[name];
+                MarketTrendParameters.flag(f, 'Enable');
+                MarketTrendParameters.flag(f, 'EnableEntry');
+                MarketTrendParameters.flag(f, 'EnableExit');
+            }
+        }
+        return p;
+    }
+
+    static get INDICATOR_FIELDS() {
+        return {
+            PriceLossBrakeTrend: ["MaxLossPct", "UseRapidMoveBrake", "RapidMoveLookbackBars", "RapidMovePct", "RapidMoveMaxLossPct", "RapidMoveConfirmationBars"],
+            BBTraversalExitTrend: ["Length", "StdDevMultiplier", "ArmPercentB", "ExitPercentB", "MaxTraversalBars", "FreezeBandsOnArm"],
+            ExtensionReboundTrend: ["ATRLength", "LookbackBars", "EntryMaxExtensionATR", "ExitMinEntryExtensionATR", "ReboundATR", "MaxBarsAfterEntry"],
+            EarlyBreakoutFailureTrend: ["MaxBarsAfterEntry", "ATRLength", "BreakoutBufferATR", "MaxFavorableProgressATR"],
+            SpikeTrend: ["Length", "SpikeMultiplier"],
+            ProfitGivebackTrend: ["Length", "ProfitActivationThreshold", "GivebackFraction"],
+            ATRTrailingTrend: ["Length", "ProfitActivationThreshold", "TrailingMultiplier"],
+            BBTrend: ['Length', 'StdDevMultiplier', 'Threshold'],
+            DonchianBreakout: ['Length', 'Length_Entry', 'Length_Exit', 'UseDynamicExitLength', 'ExitATRLength', 'ExitATRReferenceLength', 'MinExitLength', 'MaxExitLength'],
+            PriceTrend:
+                ['PriceMA', 'PriceMAEntry', 'PriceMAExit', 'SlopeLookbackBars_Entry', 'SlopeLookbackBars_Exit'],
+            RSITrend: ['Length', 'Threshold', 'EntryThreshold', 'ExitThreshold'],
+            ADXTrend: ['Length', 'Smoothing', 'EntryBiasThreshold', 'ExitBiasThreshold', 'RequireEntryAdxBiasChange', 'UseDynamicExitBiasThreshold', 'BiasDelta', 'BiasDeltaMode', 'BiasDeltaReference', 'BiasDeltaPoints', 'ClampBiasDelta'],
+            TSITrend: [
+                'LongLength', 'ShortLength', 'Threshold', 'EntryThreshold', 'ExitThreshold', 'TSIRequireEntrySlope',
+                'TSIExitOnSlopeReversal', 'TSISlopeLookbackBars_Entry', 'TSISlopeLookbackBars_Exit'
+            ],
+            SlopeTrend: [
+                'SlopeTrendMALabels', 'MAMultiplier', 'SlopeLookback', 'FlatThreshold', 'ScoreThreshold',
+                'AlignmentScoreThreshold', 'SlopeSmoothing', 'AlignementSmoothing'
+            ],
+            RefLineTrend: ['PriceLine', 'ReferenceLine', 'PricePeriod', 'ReferencePeriod', 'Source']
+        };
+    }
+}
+
+class Study_BaseTrend {
+    constructor(p, side, defaultBars) {
+        this.side = side;
+        this.entry = MarketTrendParameters.flag(p, 'EnableEntry', MarketTrendParameters.flag(p, 'Enable'));
+        this.exit = MarketTrendParameters.flag(p, 'EnableExit', MarketTrendParameters.flag(p, 'Enable'));
+        this.entryBars = MarketTrendParameters.period(p, 'ConfirmationBars_Entry', MarketTrendParameters.period(p, 'ConfirmationBars', defaultBars));
+        this.exitBars = MarketTrendParameters.period(p, 'ConfirmationBars_Exit', 1);
+        this.count = 0;
+        this.exitCount = 0;
+        this.exitCondition = false;
+        this.values = {};
+        this.entryReadings = {};
+        this.exitReadings = {};
+    }
+    confirm(pass) {
+        this.count = pass ? Math.min(this.entryBars, this.count + 1) : 0;
+        return this.count === this.entryBars;
+    }
+    confirmExit() {
+        this.exitCount = this.exitCondition ? Math.min(this.exitBars, this.exitCount + 1) : 0;
+    }
+    details(exiting) {
+        const count = exiting ? this.exitCount : this.count, required = exiting ? this.exitBars : this.entryBars;
+        const result = exiting ? (count === required ? 'Triggered exit' : 'Did not trigger exit') :
+            count === required ? 'Qualified for entry' :
+                count              ? 'Awaiting confirmation' :
+                    'Entry condition not met';
+        return Object.assign(
+            {Result: result, ConfirmationCount: count, RequiredBars: required},
+            exiting ? this.exitReadings : this.entryReadings);
+    }
+}
+
+class Study_BBTrend extends Study_BaseTrend {
+    constructor(p, side) {
+        super(p, side, 1);
+        this.n = MarketTrendParameters.period(p, 'Length', 20, 2);
+        this.mult = MarketTrendParameters.number(p, 'StdDevMultiplier', 2);
+        if (this.mult <= 0)
+            throw new Error('StdDevMultiplier must be positive');
+        this.threshold = MarketTrendParameters.number(p, 'Threshold', 0.8);
+        this.w = [];
+        this.pass = false;
+        this.values = {BB_UPPER: null, BB_LOWER: null, MIDDLE: null, PERCENTB: null, BBCONFIRMATIONCOUNT_ENTRY: 0};
+        this.entryReadings = this.exitReadings = {PercentB: null, Threshold: this.threshold};
+    }
+    update(b) {
+        MarketTrendEfs.pushWindow(this.w, b.close, this.n);
+        if (this.w.length < this.n)
+            return;
+        const mid = MarketTrendEfs.sum(this.w) / this.n;
+        const width = this.mult * Math.sqrt(this.w.reduce((a, v) => a + (v - mid) * (v - mid), 0) / this.n);
+        const pct = width === 0 ? 0.5 : (b.close - (mid - width)) / (2 * width);
+        this.pass = width !== 0 && this.side * (pct - this.threshold) >= 0;
+        this.confirm(this.pass);
+        this.exitCondition = !this.pass;
+        this.values = {
+            BB_UPPER: mid + width,
+            BB_LOWER: mid - width,
+            MIDDLE: mid,
+            PERCENTB: pct,
+            BBCONFIRMATIONCOUNT_ENTRY: this.count
+        };
+        this.entryReadings = this.exitReadings = {PercentB: pct, Threshold: this.threshold};
+    }
+}
+
+class Study_DonchianBreakout extends Study_BaseTrend {
+    constructor(p, side) {
+        super(p, side, 1);
+        const len = MarketTrendParameters.period(p, 'Length', 20);
+        const entry = MarketTrendParameters.period(p, 'Length_Entry', len), exit = MarketTrendParameters.period(p, 'Length_Exit', len);
+        this.dynamic=MarketTrendParameters.flag(p,'UseDynamicExitLength');
+        this.baseExit=exit;
+        if(this.dynamic) {
+            if(!this.exit)throw new Error('Dynamic Donchian exit length requires EnableExit');
+            this.fastATR=new ProtectionATR(MarketTrendParameters.period(p,'ExitATRLength',14));
+            this.slowATR=new ProtectionATR(MarketTrendParameters.period(p,'ExitATRReferenceLength',100));
+            this.minExit=MarketTrendParameters.period(p,'MinExitLength',5);this.maxExit=MarketTrendParameters.period(p,'MaxExitLength',75);
+            if(this.minExit>this.maxExit)throw new Error('MinExitLength must not exceed MaxExitLength');
+        }
+        this.highCapacity=side>0?entry:(this.dynamic?this.maxExit:exit);
+        this.lowCapacity=side>0?(this.dynamic?this.maxExit:exit):entry;
+        this.highLen = side > 0 ? entry : exit;
+        this.lowLen = side > 0 ? exit : entry;
+        this.highs = [];
+        this.lows = [];
+        this.active = false;
+        this.values = {
+            DONCHIANCHANNEL_UPPER: null,
+            DONCHIANCHANNEL_LOWER: null,
+            DONCHIANTREND: 0,
+            DONCHIANCONFIRMATIONCOUNT_ENTRY: 0
+        };
+        this.entryReadings =
+            this.exitReadings = {CompletedHigh: null, PriorUpper: null, CompletedLow: null, PriorLower: null};
+    }
+    update(b) {
+        let exit=this.baseExit;
+        if(this.dynamic) {
+            this.fastATR.update(b);this.slowATR.update(b);
+            let raw=this.baseExit;
+            if(this.fastATR.prior>0 && this.slowATR.prior>0)raw*=this.slowATR.prior/this.fastATR.prior;
+            exit=Math.round(Math.max(this.minExit,Math.min(this.maxExit,raw)));
+            if(this.side>0)this.lowLen=exit;else this.highLen=exit;
+        }
+        const v=this.values;
+        v.DONCHIANEXITLENGTH=exit;
+        const hi=this.highs.length>=this.highLen?MarketTrendEfs.extrema(this.highs.slice(-this.highLen),true):null;
+        const lo=this.lows.length>=this.lowLen?MarketTrendEfs.extrema(this.lows.slice(-this.lowLen),false):null;
+        const up = hi != null && b.high > hi, down = lo != null && b.low < lo;
+        const fresh = this.confirm(this.side > 0 ? up : down);
+        this.exitCondition = this.side > 0 ? down : up;
+        if (this.exitCondition)
+            this.active = false;
+        else if (fresh)
+            this.active = true;
+        this.entryReadings =
+            this.exitReadings = {CompletedHigh: b.high, PriorUpper: hi, CompletedLow: b.low, PriorLower: lo};
+        MarketTrendEfs.pushWindow(this.highs, b.high, this.highCapacity);
+        MarketTrendEfs.pushWindow(this.lows, b.low, this.lowCapacity);
+        v.DONCHIANCHANNEL_UPPER=this.highs.length>=this.highLen?MarketTrendEfs.extrema(this.highs.slice(-this.highLen),true):null;
+        v.DONCHIANCHANNEL_LOWER=this.lows.length>=this.lowLen?MarketTrendEfs.extrema(this.lows.slice(-this.lowLen),false):null;
+        v.DONCHIANTREND = this.active ? this.side : 0;
+        v.DONCHIANCONFIRMATIONCOUNT_ENTRY = this.count;
+    }
+}
+
+class PriceSlope {
+    constructor(n, back) {
+        this.n = n;
+        this.back = back;
+        this.w = [];
+        this.history = [];
+        this.ma = null;
+        this.slope = null;
+    }
+    update(close) {
+        MarketTrendEfs.pushWindow(this.w, close, this.n);
+        if (this.w.length < this.n)
+            return;
+        this.ma = MarketTrendEfs.sum(this.w) / this.n;
+        if (this.history.length === this.back)
+            this.slope = (this.ma - this.history[0]) / this.back;
+        MarketTrendEfs.pushWindow(this.history, this.ma, this.back);
+    }
+}
+
+class Study_PriceTrend extends Study_BaseTrend {
+    constructor(p, side) {
+        super(p, side, 1);
+        const n = MarketTrendParameters.period(p, 'PriceMA', 4);
+        this.a = new PriceSlope(MarketTrendParameters.period(p, 'PriceMAEntry', n), MarketTrendParameters.period(p, 'SlopeLookbackBars_Entry', 1));
+        this.b = new PriceSlope(MarketTrendParameters.period(p, 'PriceMAExit', n), MarketTrendParameters.period(p, 'SlopeLookbackBars_Exit', 1));
+        this.publish();
+    }
+    publish() {
+        this.values = {
+            PRICEMA: this.a.ma,
+            PRICEMAENTRY: this.a.ma,
+            PRICEMAEXIT: this.b.ma,
+            MASLOPE: this.a.slope,
+            MASLOPE_EXIT: this.b.slope,
+            PRICETREND: this.count === this.entryBars ? this.side : 0,
+            PRICECONFIRMATIONCOUNT_ENTRY: this.count
+        };
+        const readings = l => ({PriceMA: l.ma, Period: l.n, Slope: l.slope, SlopeThreshold: 0});
+        this.entryReadings = readings(this.a);
+        this.exitReadings = readings(this.b);
+    }
+    update(bar) {
+        this.a.update(bar.close);
+        this.b.update(bar.close);
+        this.confirm(this.side * this.a.slope > 0);
+        this.exitCondition = this.side * this.b.slope < 0;
+        this.publish();
+    }
+}
+
+class Study_RSITrend extends Study_BaseTrend {
+    constructor(p, side) {
+        super(p, side, 4);
+        this.n = MarketTrendParameters.period(p, 'Length', 38);
+        this.et = MarketTrendParameters.number(p, 'EntryThreshold', MarketTrendParameters.number(p, 'Threshold', 43.5));
+        this.xt = MarketTrendParameters.number(p, 'ExitThreshold', this.et);
+        if ([this.et, this.xt].some(v => v < 0 || v > 100))
+            throw new Error('RSI thresholds require 0..100');
+        this.prev = null;
+        this.gain = 0;
+        this.loss = 0;
+        this.changes = 0;
+        this.rsi = null;
+        this.publish();
+    }
+    publish() {
+        this.values = {
+            RSI: this.rsi,
+            RSIENTRYTHRESHOLD: this.et,
+            RSIEXITTHRESHOLD: this.xt,
+            RSICONFIRMATIONCOUNT: this.count,
+            RSITREND: this.count === this.entryBars ? this.side : 0
+        };
+        this.entryReadings = {RSI: this.rsi, Threshold: this.et};
+        this.exitReadings = {RSI: this.rsi, Threshold: this.xt};
+    }
+    update(b) {
+        const prev = this.prev;
+        this.prev = b.close;
+        if (prev === null)
+            return;
+        const d = b.close - prev, gain = Math.max(0, d), loss = Math.max(0, -d);
+        if (this.changes < this.n) {
+            this.gain += gain;
+            this.loss += loss;
+            if (++this.changes < this.n)
+                return;
+            this.gain /= this.n;
+            this.loss /= this.n;
+        } else {
+            this.gain = (this.gain * (this.n - 1) + gain) / this.n;
+            this.loss = (this.loss * (this.n - 1) + loss) / this.n;
+        }
+        this.rsi = this.loss === 0 ? (this.gain === 0 ? 50 : 100) : 100 - 100 / (1 + this.gain / this.loss);
+        this.confirm(this.side * (this.rsi - this.et) >= 0);
+        this.exitCondition = this.side * (this.rsi - this.xt) < 0;
+        this.publish();
+    }
+}
+
+class Study_ADXTrend extends Study_BaseTrend {
+    constructor(p, side) {
+        super(p, side, 1);
+        this.n = MarketTrendParameters.period(p, 'Length', 14);
+        this.smooth = MarketTrendParameters.period(p, 'Smoothing', 0, 0) || this.n;
+        this.et = MarketTrendParameters.number(p, 'EntryBiasThreshold', 25);
+        this.xt = MarketTrendParameters.number(p, 'ExitBiasThreshold', this.et);
+        if ([this.et, this.xt].some(v => v < -100 || v > 100))
+            throw new Error('ADX bias thresholds require -100..100');
+        if (MarketTrendParameters.own(p, 'EntryThreshold') || MarketTrendParameters.own(p, 'ExitThreshold'))
+            throw new Error('ADXTrend requires signed EntryBiasThreshold and ExitBiasThreshold');
+        this.dynamicExit = MarketTrendParameters.flag(p, 'UseDynamicExitBiasThreshold');
+        this.biasDeltaSettings = MarketTrendParameters.biasDeltaSettings(p);
+        this.startBias = this.extremeBias = null;
+        this.effectiveExit = this.dynamicExit ? null : this.xt;
+        this.checkBias = MarketTrendParameters.flag(p, 'RequireEntryAdxBiasChange');
+        this.history = [];
+        this.tr = 0;
+        this.plus = 0;
+        this.minus = 0;
+        this.dx = 0;
+        this.dxCount = 0;
+        this.bias = null;
+        this.adx = null;
+        this.pdi = null;
+        this.ndi = null;
+        this.publish(null);
+    }
+    calculateBiasDelta(bias) {
+        const s = this.biasDeltaSettings;
+        if (s.mode === 'Constant') return s.constant;
+        const [a,b] = s.points;
+        if (s.clamp) bias = Math.max(Math.min(a.bias,b.bias), Math.min(Math.max(a.bias,b.bias),bias));
+        return a.delta + (bias-a.bias) * (b.delta-a.delta) / (b.bias-a.bias);
+    }
+    movement(b, prev) {
+        const up = b.high - prev.high, down = prev.low - b.low;
+        return [
+            Math.max(b.high - b.low, Math.abs(b.high - prev.close), Math.abs(b.low - prev.close)),
+            up > down && up > 0 ? up : 0, down > up && down > 0 ? down : 0
+        ];
+    }
+    update(b, holding) {
+        const h = this.history, prevBias = this.bias;
+        if (h.length >= this.n) {
+            if (h.length === this.n) {
+                let cur = b;
+                for (let i = h.length - 1; i >= 0; i--) {
+                    const m = this.movement(cur, h[i]);
+                    this.tr += m[0];
+                    this.plus += m[1];
+                    this.minus += m[2];
+                    cur = h[i];
+                }
+            } else {
+                const m = this.movement(b, h[h.length - 1]);
+                this.tr += m[0] - this.tr / this.n;
+                this.plus += m[1] - this.plus / this.n;
+                this.minus += m[2] - this.minus / this.n;
+            }
+            if (this.tr <= 0)
+                this.adx = this.pdi = this.ndi = null;
+            else {
+                this.pdi = 100 * (this.plus / this.tr);
+                this.ndi = 100 * (this.minus / this.tr);
+                const total = this.pdi + this.ndi, dx = total ? 100 * Math.abs(this.pdi - this.ndi) / total : 0;
+                if (this.adx !== null)
+                    this.adx = (this.adx * (this.smooth - 1) + dx) / this.smooth;
+                else {
+                    this.dx += dx;
+                    if (++this.dxCount >= this.smooth)
+                        this.adx = this.dx / this.smooth;
+                }
+            }
+        }
+        MarketTrendEfs.pushWindow(h, b, this.n + 1);
+        this.bias = this.pdi === null ? null : this.pdi - this.ndi;
+        if (!holding) this.startBias = this.extremeBias = null;
+        else if (this.bias !== null && (this.extremeBias === null || this.side * (this.bias - this.extremeBias) > 0))
+            this.extremeBias = this.bias;
+        this.effectiveExit = this.dynamicExit ? (this.extremeBias === null ? null : this.extremeBias + this.calculateBiasDelta(this.extremeBias)) : this.xt;
+        const changing = !this.checkBias || (prevBias !== null && this.side * (this.bias - prevBias) > 0);
+        this.confirm(this.bias !== null && this.side * (this.bias - this.et) >= 0 && changing);
+        this.exitCondition = holding && this.exit && this.bias !== null &&
+            (this.side * (this.bias - this.xt) <= 0 ||
+                (this.effectiveExit !== null && this.side * (this.bias - this.effectiveExit) <= 0));
+        this.publish(prevBias);
+    }
+    open() {
+        this.startBias = this.extremeBias = this.bias;
+        this.effectiveExit = this.dynamicExit ? (this.extremeBias === null ? null : this.extremeBias + this.calculateBiasDelta(this.extremeBias)) : this.xt;
+        this.values.ADXSTARTBIAS = this.startBias;
+        this.values.ADXEXTREMEBIAS = this.extremeBias;
+        this.values.ADXEXITBIASTHRESHOLD = this.effectiveExit;
+    }
+    publish(prev) {
+        this.values = {
+            ADX: this.adx,
+            PDI: this.pdi,
+            NDI: this.ndi,
+            ADXBIAS: this.bias,
+            ADXENTRYBIASTHRESHOLD: this.et,
+            ADXEXITBIASTHRESHOLD: this.effectiveExit,
+            ADXSTARTBIAS: this.startBias,
+            ADXEXTREMEBIAS: this.extremeBias,
+            ADXLENGTH: this.n,
+            ADXSMOOTHING: this.smooth,
+            ADXCONFIRMATIONBARS: this.entryBars,
+            ADXCONFIRMATIONCOUNT: this.count,
+            ADXTREND: this.count === this.entryBars ? this.side : 0
+        };
+        const row = t => ({
+            ADXBias: this.bias,
+            Threshold: t,
+            ADX: this.adx,
+            PlusDI: this.pdi,
+            MinusDI: this.ndi,
+            PrevADXBias: prev,
+            CurADXBias: this.bias,
+            RequireEntryAdxBiasChange: +this.checkBias
+        });
+        this.entryReadings = row(this.et);
+        this.exitReadings = row(this.effectiveExit);
+    }
+}
+
+class EmaPair {
+    constructor(n) {
+        this.n = n;
+        this.count = 0;
+        this.x = 0;
+        this.y = 0;
+    }
+    update(x, y) {
+        if (this.count < this.n) {
+            this.x += x;
+            this.y += y;
+            if (++this.count < this.n)
+                return false;
+            this.x /= this.n;
+            this.y /= this.n;
+        } else {
+            const alpha = 2 / (this.n + 1);
+            this.x += alpha * (x - this.x);
+            this.y += alpha * (y - this.y);
+        }
+        return true;
+    }
+}
+
+class Study_TSITrend extends Study_BaseTrend {
+    constructor(p, side) {
+        super(p, side, 2);
+        this.slow = new EmaPair(MarketTrendParameters.period(p, 'LongLength', 24));
+        this.fast = new EmaPair(MarketTrendParameters.period(p, 'ShortLength', 5));
+        this.eb = MarketTrendParameters.period(p, 'TSISlopeLookbackBars_Entry', 2);
+        this.xb = MarketTrendParameters.period(p, 'TSISlopeLookbackBars_Exit', 10);
+        this.et = MarketTrendParameters.number(p, 'EntryThreshold', MarketTrendParameters.number(p, 'Threshold', side * 16));
+        this.xt = MarketTrendParameters.number(p, 'ExitThreshold', this.et);
+        if ([this.et, this.xt].some(v => Math.abs(v) > 100))
+            throw new Error('Invalid TSI threshold');
+        this.checkEntry = MarketTrendParameters.flag(p, 'TSIRequireEntrySlope', true);
+        this.checkExit = MarketTrendParameters.flag(p, 'TSIExitOnSlopeReversal', true);
+        this.prev = null;
+        this.history = [];
+        this.tsi = null;
+        this.es = null;
+        this.xs = null;
+        this.publish();
+    }
+    publish() {
+        this.values = {
+            TSI: this.tsi,
+            TSI_SLOPE: this.es,
+            TSI_SLOPE_EXIT: this.xs,
+            TSI_ENTRYTREND: this.count === this.entryBars ? this.side : 0,
+            TSICONFIRMATIONCOUNT_ENTRY: this.count,
+            TSICONFIRMATIONCOUNT_EXIT: this.exitCount
+        };
+        this.entryReadings =
+            {TSI: this.tsi, Threshold: this.et, Slope: this.es, SlopeCheckEnabled: +this.checkEntry};
+        this.exitReadings =
+            {TSI: this.tsi, Threshold: this.xt, Slope: this.xs, SlopeCheckEnabled: +this.checkExit};
+    }
+    confirmExit() {
+        super.confirmExit();
+        this.values.TSICONFIRMATIONCOUNT_EXIT = this.exitCount;
+    }
+    update(b) {
+        const prev = this.prev;
+        this.prev = b.close;
+        if (prev === null)
+            return;
+        const d = b.close - prev;
+        if (!this.slow.update(d, Math.abs(d)) || !this.fast.update(this.slow.x, this.slow.y))
+            return;
+        this.tsi = this.fast.y === 0 ? 0 : 100 * this.fast.x / this.fast.y;
+        const h = this.history, slope = n => h.length < n ? null : (this.tsi - h[h.length - n]) / n;
+        this.es = slope(this.eb);
+        this.xs = slope(this.xb);
+        MarketTrendEfs.pushWindow(h, this.tsi, Math.max(this.eb, this.xb));
+        this.confirm(this.side * (this.tsi - this.et) >= 0 && (!this.checkEntry || this.side * this.es > 0));
+        this.exitCondition = this.side * (this.tsi - this.xt) < 0 || this.checkExit && this.side * this.xs < 0;
+        this.publish();
+    }
+}
+
+class TrendLine {
+    constructor(n, kind) {
+        this.n = n;
+        this.kind = kind;
+        this.w = [];
+        this.sum = 0;
+        this.xy = 0;
+        this.value = 0;
+        if (kind !== 'MA' && (kind !== 'SEM' || n < 2))
+            throw new Error('Invalid MA/SEM line');
+    }
+    update(v) {
+        const w = this.w, n = this.n;
+        if (w.length === n) {
+            const old = w.shift();
+            if (this.kind === 'SEM')
+                this.xy += this.sum + v - old * (n + 1);
+            this.sum += v - old;
+            w.push(v);
+        } else {
+            w.push(v);
+            if (w.length === n)
+                for (let i = 0; i < n; i++) {
+                    const y = w[n - 1 - i];
+                    this.sum += y;
+                    if (this.kind === 'SEM')
+                        this.xy += (i + 1) * y;
+                }
+        }
+        this.value = this.sum / n;
+        if (this.kind === 'SEM') {
+            const x = n * (n + 1) / 2, den = n * (n * (n + 1) * (2 * n + 1) / 6) - x * x;
+            this.value = (this.sum - ((n * this.xy - x * this.sum) / den) * x) / n;
+        }
+        return this.value;
+    }
+}
+
+class Study_RefLineTrend extends Study_BaseTrend {
+    constructor(p, side) {
+        super(p, side, 1);
+        this.price = new TrendLine(MarketTrendParameters.period(p, 'PricePeriod', 4), p.PriceLine || 'MA');
+        this.ref = new TrendLine(MarketTrendParameters.period(p, 'ReferencePeriod', 130), p.ReferenceLine || 'MA');
+        this.source = p.Source || 'ohlc4';
+        this.values = {
+            PriceLine: null,
+            ReferenceLine: null,
+            REFLINETREND: 0,
+            REFLINECONFIRMATIONCOUNT_ENTRY: 0,
+            REFLINECONFIRMATIONCOUNT_EXIT: 0,
+            REFLINECONFIRMATIONCOUNT: 0
+        };
+        this.entryReadings = this.exitReadings = {PriceLine: null, ReferenceLine: null};
+    }
+    update(b) {
+        const v = MarketTrendEfs.priceSource(b, this.source), p = this.price, r = this.ref;
+        p.update(v);
+        r.update(v);
+        const a = p.w.length === p.n ? p.value : null, z = r.w.length === r.n ? r.value : null;
+        const ready = a !== null && z !== null, side = ready ? Math.sign(a - z) : 0;
+        this.confirm(side === this.side);
+        this.exitCondition = ready && side !== this.side;
+        this.confirmExit();
+        this.values = {
+            PriceLine: a,
+            ReferenceLine: z,
+            REFLINETREND: side,
+            REFLINECONFIRMATIONCOUNT_ENTRY: this.count,
+            REFLINECONFIRMATIONCOUNT_EXIT: this.exitCount,
+            REFLINECONFIRMATIONCOUNT: this.count
+        };
+        this.entryReadings = this.exitReadings = {PriceLine: a, ReferenceLine: z};
+    }
+}
+
+class Study_SlopeTrend extends Study_BaseTrend {
+    constructor(p, side) {
+        super(p, side, 3);
+        this.back = MarketTrendParameters.period(p, 'SlopeLookback', 6);
+        this.flat = MarketTrendParameters.number(p, 'FlatThreshold', 0);
+        this.threshold = MarketTrendParameters.number(p, 'ScoreThreshold', 0.6);
+        this.alignThreshold = MarketTrendParameters.number(p, 'AlignmentScoreThreshold', 0);
+        this.sn = MarketTrendParameters.period(p, 'SlopeSmoothing', 14);
+        this.an = MarketTrendParameters.period(p, 'AlignementSmoothing', 14);
+        const labels = p.SlopeTrendMALabels ||
+            [25, 65, 130, 170, 276, 552, 828, 1380, 2208, 3588].map((N, i) => ({N: N, Label: String(i)}));
+        const ns =
+            labels.map(x => Math.round(MarketTrendParameters.period(x, 'N', 1) * MarketTrendParameters.number(p, 'MAMultiplier', 1))).sort((a, b) => a - b);
+        if (!Array.isArray(labels) ||
+            labels.some((x, i) => !x.Label || labels.findIndex(y => y.Label === x.Label) !== i))
+            throw new Error('Invalid or duplicate SlopeTrend MA label');
+        if (ns.length < 2 || ns[0] < 1 || ns.some((n, i) => i && ns[i - 1] === n) || this.flat < 0 ||
+            this.threshold <= 0 || this.threshold > 1 || this.alignThreshold < 0 || this.alignThreshold >= 1)
+            throw new Error('Invalid SlopeTrend configuration');
+        this.lines = ns.map(n => ({ma: new TrendLine(n, 'MA'), past: []}));
+        this.ss = [];
+        this.as = [];
+        this.values = {SlopeScore: null, AlignmentScore: null, SLOPETREND: null, SLOPECONFIRMATIONCOUNT: 0};
+        this.readings();
+    }
+    readings() {
+        this.entryReadings = this.exitReadings = {
+            SlopeScore: this.values.SlopeScore,
+            ScoreThreshold: this.side * this.threshold,
+            AlignmentScore: this.values.AlignmentScore,
+            AlignmentThreshold: this.side * this.alignThreshold
+        };
+    }
+    update(b) {
+        const price = MarketTrendEfs.priceSource(b, 'ohlc4');
+        let prev = null, votes = 0, alignment = 0, ready = true;
+        for (const l of this.lines) {
+            const ma = l.ma.update(price);
+            if (l.past.length === this.back) {
+                const slope = (ma - l.past[0]) / this.back;
+                if (Math.abs(slope) > this.flat)
+                    votes += Math.sign(slope);
+            } else
+                ready = false;
+            MarketTrendEfs.pushWindow(l.past, ma, this.back);
+            if (prev !== null)
+                alignment += Math.sign(prev - ma);
+            prev = ma;
+        }
+        if (ready) {
+            MarketTrendEfs.pushWindow(this.ss, votes, this.sn);
+            MarketTrendEfs.pushWindow(this.as, alignment, this.an);
+        }
+        const score = this.ss.length === this.sn ? MarketTrendEfs.sum(this.ss) / (this.sn * this.lines.length) : null;
+        const align = this.as.length === this.an ? MarketTrendEfs.sum(this.as) / (this.an * (this.lines.length - 1)) : null;
+        // The native group publishes both scores individually while their smoothers warm up.
+        const valid = score !== null && align !== null,
+            pass = valid && this.side * score >= this.threshold && this.side * align > this.alignThreshold;
+        this.confirm(pass);
+        this.exitCondition = valid && !pass;
+        this.values = {
+            SlopeScore: score,
+            AlignmentScore: align,
+            SLOPETREND: valid ? (this.count === this.entryBars ? this.side : 0) : null,
+            SLOPECONFIRMATIONCOUNT: this.count
+        };
+        this.readings();
+    }
+}
+
+class Study_ATRTrailingTrend extends Study_BaseTrend {
+    constructor(p, side) {
+        super(p, side, 1);
+        if (MarketTrendParameters.flag(p, "EnableEntry")) throw new Error("ATRTrailingTrend supports EnableExit only");
+        this.length = MarketTrendParameters.period(p, "Length", 14);
+        this.activation = MarketTrendParameters.number(p, "ProfitActivationThreshold", 1.5);
+        this.multiplier = MarketTrendParameters.number(p, "TrailingMultiplier", 1);
+        if (this.activation < 0 || this.multiplier <= 0) throw new Error("Invalid ATR trailing parameters");
+        this.atr = this.previous = this.entryPrice = this.entryAtr = this.extreme = this.stop = this.tested = null;
+        this.warmup = this.total = 0;
+        this.armed = false;
+        this.completed = {high: 0, low: 0};
+        this.publish();
+    }
+    update(b, holding) {
+        this.completed = b;
+        let range = b.high - b.low;
+        if (this.previous !== null) range = Math.max(range, Math.abs(b.high-this.previous), Math.abs(b.low-this.previous));
+        this.previous = b.close;
+        if (this.warmup < this.length) {
+            this.total += range;
+            if (++this.warmup === this.length) this.atr = this.total / this.length;
+        } else this.atr = (this.atr * (this.length-1) + range) / this.length;
+        this.exitCondition = false;
+        this.tested = holding ? this.stop : null;
+        if (!holding) {
+            this.entryPrice = this.entryAtr = this.extreme = this.stop = null;
+            this.armed = false;
+        } else {
+            if (this.entryAtr === null) this.entryAtr = this.atr;
+            if (this.entryPrice !== null && this.entryAtr !== null && this.atr !== null) {
+                this.exitCondition = this.tested !== null && (this.side > 0 ? b.low <= this.tested : b.high >= this.tested);
+                const favorable = this.side > 0 ? b.high : b.low;
+                if (this.side * (favorable-this.extreme) > 0) this.extreme = favorable;
+                if (this.side * (this.extreme-this.entryPrice) >= this.activation*this.entryAtr) this.armed = true;
+                if (this.armed) {
+                    const candidate = this.extreme-this.side*this.multiplier*this.atr;
+                    if (this.stop === null || this.side*(candidate-this.stop)>0) this.stop=candidate;
+                }
+            }
+        }
+        this.publish();
+    }
+    open(close) {
+        this.entryPrice = this.extreme = close;
+        this.entryAtr = this.atr;
+        this.stop = this.tested = null;
+        this.armed = this.exitCondition = false;
+        if (this.atr !== null && this.activation === 0) {
+            this.armed = true;
+            this.stop = close-this.side*this.multiplier*this.atr;
+        }
+        this.publish();
+    }
+    publish() {
+        this.values = {ATR:this.atr, ATRTRAILINGSTOP:this.stop, ATRTRAILINGACTIVE:+this.armed};
+        this.entryReadings = this.exitReadings = {
+            ATR:this.atr, EntryPrice:this.entryPrice, EntryATR:this.entryAtr, FavorableExtreme:this.extreme,
+            ProfitActivationThreshold:this.activation, TrailingMultiplier:this.multiplier, Activated:+this.armed,
+            TestedStop:this.tested, Stop:this.stop, CompletedHigh:this.completed.high, CompletedLow:this.completed.low
+        };
+    }
+}
+
+class ProtectionATR {
+    constructor(length) {
+        this.length = length;
+        this.count = this.total = 0;
+        this.value = this.prior = this.previousClose = this.trueRange = null;
+    }
+    update(b) {
+        this.prior = this.value;
+        let range = b.high - b.low;
+        if (this.previousClose !== null)
+            range = Math.max(range, Math.abs(b.high - this.previousClose), Math.abs(b.low - this.previousClose));
+        this.previousClose = b.close;
+        this.trueRange = range;
+        if (this.count < this.length) {
+            this.total += range;
+            if (++this.count === this.length) this.value = this.total / this.length;
+        } else this.value = (this.value * (this.length - 1) + range) / this.length;
+    }
+}
+
+class Study_SpikeTrend extends Study_BaseTrend {
+    constructor(p, side) {
+        super(p, side, 1);
+        if (this.exit) throw new Error("SpikeTrend is an entry filter; use EnableEntry");
+        this.atr = new ProtectionATR(MarketTrendParameters.period(p, "Length", 14));
+        this.multiplier = MarketTrendParameters.number(p, "SpikeMultiplier", 2.5);
+        if (this.multiplier <= 0) throw new Error("SpikeMultiplier must be positive");
+        this.publish();
+    }
+    update(b) {
+        this.atr.update(b);
+        const threshold = this.atr.prior === null ? null : this.multiplier * this.atr.prior;
+        this.confirm(threshold !== null && this.atr.trueRange <= threshold);
+        this.publish();
+    }
+    publish() {
+        const a = this.atr, threshold = a.prior === null ? null : this.multiplier * a.prior;
+        const ratio = a.prior > 0 ? a.trueRange / a.prior : null;
+        this.values = {
+            SPIKEATR: a.value, SPIKEPREVATR: a.prior, SPIKETRUERANGE: a.trueRange,
+            SPIKERATIO: ratio, SPIKETHRESHOLD: threshold, SPIKECONFIRMATIONCOUNT_ENTRY: this.count
+        };
+        this.entryReadings = {TrueRange: a.trueRange, PreviousATR: a.prior, SpikeMultiplier: this.multiplier,
+            Threshold: threshold, RangeATRRatio: ratio};
+    }
+}
+
+class Study_ProfitGivebackTrend extends Study_BaseTrend {
+    constructor(p, side) {
+        super(p, side, 1);
+        if (this.entry) throw new Error("ProfitGivebackTrend is an exit filter; use EnableExit");
+        this.atr = new ProtectionATR(MarketTrendParameters.period(p, "Length", 14));
+        this.activation = MarketTrendParameters.number(p, "ProfitActivationThreshold", 1.5);
+        this.fraction = MarketTrendParameters.number(p, "GivebackFraction", 0.3);
+        if (this.activation < 0 || this.fraction <= 0 || this.fraction > 1)
+            throw new Error("Invalid profit giveback thresholds");
+        this.entryPrice = this.entryAtr = this.extreme = this.maximumProfit = this.currentProfit = null;
+        this.giveback = this.stop = this.completedClose = null;
+        this.armed = false;
+        this.publish();
+    }
+    update(b, holding) {
+        this.atr.update(b);
+        this.completedClose = b.close;
+        this.exitCondition = false;
+        if (!holding) {
+            this.entryPrice = this.entryAtr = this.extreme = this.maximumProfit = this.currentProfit = null;
+            this.giveback = this.stop = null;
+            this.armed = false;
+        } else {
+            if (this.entryAtr === null) this.entryAtr = this.atr.value;
+            if (this.entryPrice !== null && this.extreme !== null) {
+                const favorable = this.side > 0 ? b.high : b.low;
+                if (this.side * (favorable - this.extreme) > 0) this.extreme = favorable;
+                this.maximumProfit = this.side * (this.extreme - this.entryPrice);
+                this.currentProfit = this.side * (b.close - this.entryPrice);
+                this.giveback = this.maximumProfit > 0 ? (this.maximumProfit - this.currentProfit) / this.maximumProfit : null;
+                if (this.entryAtr !== null && this.maximumProfit > 0 && this.maximumProfit >= this.activation * this.entryAtr)
+                    this.armed = true;
+                if (this.armed) {
+                    this.stop = this.entryPrice + this.side * (1 - this.fraction) * this.maximumProfit;
+                    // The completed close follows the high and low, allowing same-bar rejection detection.
+                    this.exitCondition = this.side * (b.close - this.stop) <= 0;
+                }
+            }
+        }
+        this.publish();
+    }
+    open(close) {
+        this.entryPrice = this.extreme = this.completedClose = close;
+        this.entryAtr = this.atr.value;
+        this.maximumProfit = this.currentProfit = 0;
+        this.giveback = this.stop = null;
+        this.armed = this.exitCondition = false;
+        this.publish();
+    }
+    confirmExit() {
+        super.confirmExit();
+        this.values.GIVEBACKCONFIRMATIONCOUNT_EXIT = this.exitCount;
+    }
+    publish() {
+        this.values = {
+            GIVEBACKATR: this.atr.value, GIVEBACKSTOP: this.stop, GIVEBACKACTIVE: +this.armed,
+            GIVEBACKMAXPROFIT: this.maximumProfit, GIVEBACKCURRENTPROFIT: this.currentProfit,
+            GIVEBACKFRACTION: this.giveback, GIVEBACKCONFIRMATIONCOUNT_EXIT: this.exitCount
+        };
+        this.exitReadings = {
+            ATR: this.atr.value, EntryPrice: this.entryPrice, EntryATR: this.entryAtr,
+            FavorableExtreme: this.extreme, MaxProfit: this.maximumProfit, CurrentProfit: this.currentProfit,
+            GivebackFraction: this.giveback, Threshold: this.fraction, ProfitActivationThreshold: this.activation,
+            Activated: +this.armed, Stop: this.stop, CompletedClose: this.completedClose
+        };
+    }
+}
+
+class Study_PriceLossBrakeTrend extends Study_BaseTrend {
+    constructor(p,side) {
+        super(p,side,1);
+        this.maxLoss=MarketTrendParameters.number(p,'MaxLossPct',.5);
+        if(this.entry || this.maxLoss<=0 || this.maxLoss>=100)throw new Error('PriceLossBrakeTrend is exit-only and requires 0 < MaxLossPct < 100');
+        this.rapid=MarketTrendParameters.flag(p,'UseRapidMoveBrake');
+        this.lookback=this.rapid?MarketTrendParameters.period(p,'RapidMoveLookbackBars',3):3;
+        this.rapidBars=this.rapid?MarketTrendParameters.period(p,'RapidMoveConfirmationBars',1):1;
+        this.movePct=this.rapid?MarketTrendParameters.number(p,'RapidMovePct',.4):.4;
+        this.rapidMaxLoss=this.rapid?MarketTrendParameters.number(p,'RapidMoveMaxLossPct',.5):.5;
+        if(this.rapid && (this.movePct<=0 || this.movePct>=100 || this.rapidMaxLoss<=0 || this.rapidMaxLoss>=100))throw new Error('Rapid move percentages must be greater than zero and less than 100');
+        this.closes=[];this.rapidCount=0;this.move=this.rapidStop=null;
+        this.entryPrice=this.stop=this.lossPct=null;this.publish();
+    }
+    update(b,holding) {
+        this.exitCondition=false;
+        this.move=null;
+        if(this.rapid){
+            if(this.closes.length===this.lookback && this.closes[0]>0)this.move=Math.max(0,this.side*(this.closes[0]-b.close)/this.closes[0]*100);
+            MarketTrendEfs.pushWindow(this.closes,b.close,this.lookback);
+        }
+        const hit=holding && this.rapid && this.entryPrice>0 && this.rapidStop!==null && this.side*(b.close-this.rapidStop)<=0 && this.move!==null && this.move>=this.movePct;
+        this.rapidCount=hit?Math.min(this.rapidCount+1,this.rapidBars):0;
+        if(!holding)this.entryPrice=this.stop=this.lossPct=this.rapidStop=null;
+        else if(this.entryPrice>0 && this.stop!==null){
+            this.lossPct=Math.max(0,this.side*(this.entryPrice-b.close)/this.entryPrice*100);
+            this.exitCondition=this.side*(b.close-this.stop)<=0;
+        }
+        this.publish();
+    }
+    open(close){this.rapidCount=0;this.rapidStop=this.rapid && close>0?close*(1-this.side*this.rapidMaxLoss/100):null;this.entryPrice=close;this.stop=close>0?close*(1-this.side*this.maxLoss/100):null;this.lossPct=close>0?0:null;this.publish();}
+    publish(){this.values={RAPIDMOVEPCT:this.move,RAPIDLOSSBRAKESTOP:this.rapidStop,RAPIDLOSSBRAKECONFIRMATIONCOUNT:this.rapidCount,PRICELOSSBRAKEENTRY:this.entryPrice,PRICELOSSBRAKESTOP:this.stop,PRICELOSSBRAKEPCT:this.lossPct,PRICELOSSBRAKECONFIRMATIONCOUNT:this.exitCount};}
+    confirmExit(){super.confirmExit();this.publish();}
+}
+
+class Study_BBTraversalExitTrend extends Study_BaseTrend {
+    constructor(p,side){
+        super(p,side,1);
+        if(this.entry)throw new Error('BBTraversalExitTrend is exit-only');
+        this.n=MarketTrendParameters.period(p,'Length',20,2);
+        this.multiplier=MarketTrendParameters.number(p,'StdDevMultiplier',2);
+        this.armAt=MarketTrendParameters.number(p,'ArmPercentB',1);this.exitAt=MarketTrendParameters.number(p,'ExitPercentB',.5);
+        this.maxBars=MarketTrendParameters.period(p,'MaxTraversalBars',4);
+        this.freeze=MarketTrendParameters.flag(p,'FreezeBandsOnArm',true);
+        if(this.multiplier<=0 || this.armAt<=this.exitAt || this.maxBars<this.exitBars)throw new Error('Invalid BBTraversalExitTrend parameters');
+        this.closes=[];this.lower=this.width=null;this.reset();this.publish();
+    }
+    reset(){this.armed=false;this.age=0;this.frozenLower=this.frozenWidth=this.percentB=null;}
+    open(close){
+        if(!(this.width>0))return;
+        const raw=(close-this.lower)/this.width;
+        if((this.side>0?raw:1-raw)<this.armAt)return;
+        this.armed=true;this.age=0;this.frozenLower=this.lower;this.frozenWidth=this.width;this.percentB=raw;this.publish();
+    }
+    update(b,holding){
+        MarketTrendEfs.pushWindow(this.closes,b.close,this.n);this.lower=this.width=null;
+        if(this.closes.length===this.n){
+            const mean=MarketTrendEfs.sum(this.closes)/this.n;
+            const half=this.multiplier*Math.sqrt(this.closes.reduce((s,x)=>s+(x-mean)*(x-mean),0)/this.n);
+            this.lower=mean-half;this.width=2*half;
+        }
+        this.exitCondition=false;
+        if(!holding)this.reset();
+        else if(!this.armed)this.open(b.close);
+        else if(this.age>=this.maxBars)this.reset();
+        else {
+            ++this.age;
+            const lower=this.freeze?this.frozenLower:this.lower,width=this.freeze?this.frozenWidth:this.width;
+            this.percentB=width>0?(b.close-lower)/width:null;
+            this.exitCondition=this.percentB!==null && (this.side>0?this.percentB:1-this.percentB)<=this.exitAt;
+        }
+        this.publish();
+    }
+    publish(){this.values={BBTRAVERSALARMED:this.armed?1:0,BBTRAVERSALAGE:this.age,BBTRAVERSALPERCENTB:this.percentB,BBTRAVERSALCONFIRMATIONCOUNT:this.exitCount};}
+    confirmExit(){super.confirmExit();this.publish();}
+}
+
+class Study_ExtensionReboundTrend extends Study_BaseTrend {
+    constructor(p,side) {
+        super(p,side,1);
+        this.atr=new ProtectionATR(MarketTrendParameters.period(p,'ATRLength',14));
+        this.n=MarketTrendParameters.period(p,'LookbackBars',3);
+        this.maxBars=MarketTrendParameters.period(p,'MaxBarsAfterEntry',6);
+        this.maxExtension=MarketTrendParameters.number(p,'EntryMaxExtensionATR',4);
+        this.minExtension=MarketTrendParameters.number(p,'ExitMinEntryExtensionATR',2);
+        this.rebound=MarketTrendParameters.number(p,'ReboundATR',1);
+        if(this.maxBars>=2147483647 || this.maxBars<this.exitBars || this.maxExtension<=0 || this.minExtension<0 || this.rebound<=0)throw new Error('Invalid extension/rebound parameters');
+        this.closes=[];this.atrs=[];this.ratio=null;this.age=0;
+        this.entryExtension=this.entryAtr=this.lowClose=this.reboundRatio=null;
+    }
+    update(b,holding) {
+        this.atr.update(b);this.ratio=null;
+        if(this.closes.length===this.n) {
+            if(this.atrs[0]>0)this.ratio=Math.max(0,this.side*(b.close-this.closes[0])/this.atrs[0]);
+            this.closes.shift();this.atrs.shift();
+        }
+        this.closes.push(b.close);this.atrs.push(this.atr.value);
+        this.confirm(this.ratio!==null && this.ratio<=this.maxExtension);
+        this.exitCondition=false;
+        if(!holding){this.age=0;this.entryExtension=this.entryAtr=this.lowClose=this.reboundRatio=null;}
+        else {
+            this.age=Math.min(this.age+1,this.maxBars+1);
+            if(this.lowClose!==null)this.lowClose=this.side>0?Math.max(this.lowClose,b.close):Math.min(this.lowClose,b.close);
+            this.reboundRatio=this.entryAtr>0 && this.lowClose!==null?this.side*(this.lowClose-b.close)/this.entryAtr:null;
+            this.exitCondition=this.age<=this.maxBars && this.entryExtension!==null && this.entryExtension>=this.minExtension && this.reboundRatio!==null && this.reboundRatio>=this.rebound;
+        }
+        this.publish();
+    }
+    open(close){this.age=0;this.entryExtension=this.ratio;this.entryAtr=this.atr.prior;this.lowClose=close;this.reboundRatio=0;this.publish();}
+    publish(){this.values={EXTENSIONATR:this.ratio,REBOUNDENTRYEXTENSION:this.entryExtension,REBOUNDENTRYATR:this.entryAtr,REBOUNDATR:this.reboundRatio,REBOUNDAGE:this.age,REBOUNDCONFIRMATIONCOUNT:this.exitCount};}
+    confirmExit(){super.confirmExit();this.publish();}
+}
+
+class Study_EarlyBreakoutFailureTrend extends Study_BaseTrend {
+    constructor(p, side) {
+        super(p, side, 1);
+        if (this.entry) throw new Error('EarlyBreakoutFailureTrend is exit-only');
+        this.exitBars = MarketTrendParameters.period(p, 'ConfirmationBars_Exit', 2);
+        this.maxBars = MarketTrendParameters.period(p, 'MaxBarsAfterEntry', 6);
+        this.atr = new ProtectionATR(MarketTrendParameters.period(p, 'ATRLength', 14));
+        this.buffer = MarketTrendParameters.number(p, 'BreakoutBufferATR', .2);
+        this.maxProgress = MarketTrendParameters.number(p, 'MaxFavorableProgressATR', .5);
+        if (this.buffer < 0 || this.maxProgress <= 0) throw new Error('Invalid early breakout failure parameters');
+        this.age = 0;
+        this.entryPrice = this.entryAtr = this.breakout = this.low = this.progress = null;
+    }
+    update(b, holding, filters) {
+        this.atr.update(b);
+        this.exitCondition = false;
+        if (!holding) {
+            this.age = 0;
+            this.entryPrice = this.entryAtr = this.breakout = this.low = this.progress = null;
+        } else {
+            this.age = Math.min(this.age + 1, this.maxBars + 1);
+            if (this.low !== null) this.low = this.side>0?Math.max(this.low,b.high):Math.min(this.low,b.low);
+            this.progress = this.low === null ? null : this.side*(this.low-this.entryPrice);
+            const adx = filters.ADXTrend;
+            this.exitCondition = this.age <= this.maxBars && this.entryAtr > 0 && this.breakout !== null &&
+                this.side*(b.close-(this.breakout-this.side*this.buffer*this.entryAtr)) < 0 &&
+                adx.bias !== null && adx.entryReadings.PrevADXBias !== null && this.side*(adx.bias-adx.entryReadings.PrevADXBias) < 0 &&
+                this.progress !== null && this.progress < this.maxProgress * this.entryAtr;
+        }
+        this.publish();
+    }
+    open(close, breakout) {
+        this.age = this.exitCount = 0;
+        this.entryPrice = this.low = close;
+        this.entryAtr = this.atr.value;
+        this.breakout = breakout;
+        this.progress = 0;
+        this.publish();
+    }
+    publish() {
+        this.values = {EARLYFAILUREAGE:this.age, EARLYFAILUREBREAKOUT:this.breakout,
+            EARLYFAILUREENTRYATR:this.entryAtr, EARLYFAILUREPROGRESS:this.progress,
+            EARLYFAILURECONFIRMATIONCOUNT:this.exitCount};
+    }
+    confirmExit() { super.confirmExit(); this.publish(); }
+}
+
+class Study_TrendGroup {
+    constructor(g) {
+        this.tag = g.Tag;
+        this.ema = new Study_EntryEMA(g, g.Direction === 'LONG' ? 1 : -1);
+        this.side = g.Direction === 'LONG' ? 1 : -1;
+        this.seconds = MarketTrendParameters.seconds(MarketTrendParameters.own(g, 'Interval') ? g.Interval : '1 hour');
+        this.filters = {};
+        this.trend = null;
+        this.raw = null;
+        this.fresh = false;
+        this.changed = false;
+        this.exiting = false;
+        this.active = null;
+        for (const k of Object.keys(MarketTrendEfs.TREND_TYPES)) {
+            const p = g[k];
+            if (!p)
+                continue;
+            const enabled = MarketTrendParameters.flag(p, 'Enable');
+            if (k === 'RefLineTrend' || MarketTrendParameters.flag(p, 'EnableEntry', enabled) || MarketTrendParameters.flag(p, 'EnableExit', enabled))
+                this.filters[k] = new MarketTrendEfs.TREND_TYPES[k](p, this.side);
+        }
+        if (this.filters.EarlyBreakoutFailureTrend && (!this.filters.DonchianBreakout || !this.filters.DonchianBreakout.entry || !this.filters.ADXTrend))
+            throw new Error('EarlyBreakoutFailureTrend requires Donchian entry and enabled ADXTrend');
+    }
+    complete(b) {
+        this.ema.update(b.close);
+        const holding = !!this.trend;
+        this.exiting = holding;
+        for (const k of Object.keys(this.filters))
+            this.filters[k].update(b, holding, this.filters);
+        const bb = this.filters.BBTrend, dc = this.filters.DonchianBreakout;
+        this.fresh = !!dc && dc.count === dc.entryBars;
+        if (bb && bb.entry && bb.values.PERCENTB === null)
+            return;
+        this.raw = !bb || bb.pass ? this.side : 0;
+        let any = false, pass = true, exit = false;
+        for (const k of Object.keys(this.filters)) {
+            const f = this.filters[k];
+            if (k !== 'RefLineTrend')
+                f.confirmExit();
+            if (f.entry) {
+                any = true;
+                pass = pass && f.count === f.entryBars;
+            }
+            if (f.exit && (f.exitCount === f.exitBars || (k === 'PriceLossBrakeTrend' && f.rapid && f.rapidCount >= f.rapidBars)))
+                exit = true;
+        }
+        const trend = (holding ? !exit : any && pass && (!this.ema.n || this.ema.pass)) ? this.side : 0;
+        if (!holding && trend && this.filters.PriceLossBrakeTrend) this.filters.PriceLossBrakeTrend.open(b.close);
+        if (!holding && trend && this.filters.BBTraversalExitTrend) this.filters.BBTraversalExitTrend.open(b.close);
+        if (!holding && trend && this.filters.ExtensionReboundTrend) this.filters.ExtensionReboundTrend.open(b.close);
+        if (!holding && trend && this.filters.EarlyBreakoutFailureTrend)
+            this.filters.EarlyBreakoutFailureTrend.open(b.close, this.side>0?dc.entryReadings.PriorUpper:dc.entryReadings.PriorLower);
+        if (!holding && trend && this.filters.ADXTrend) this.filters.ADXTrend.open();
+        if (!holding && trend && this.filters.ProfitGivebackTrend) this.filters.ProfitGivebackTrend.open(b.close);
+        if (!holding && trend && this.filters.ATRTrailingTrend) this.filters.ATRTrailingTrend.open(b.close);
+        this.changed = trend !== (this.trend || 0);
+        this.trend = trend;
+    }
+    begin(previous, current) {
+        this.changed = this.fresh = false;
+        if (!previous)
+            return;
+        const a = this.active;
+        this.active = a ? {
+                open: a.open,
+                high: Math.max(a.high, previous.high),
+                low: Math.min(a.low, previous.low),
+                close: previous.close
+            } :
+            previous;
+        if (Math.floor(previous.time / this.seconds) !== Math.floor(current.time / this.seconds)) {
+            this.complete(this.active);
+            this.active = null;
+        }
+    }
+    output(row) {
+        const prefix = this.tag + '_';
+        row[prefix + 'TREND'] = this.trend;
+        row[prefix + 'RAWTREND'] = this.raw;
+        row[prefix + 'CONFIRMATIONCOUNT'] = this.trend ? 1 : 0;
+        for (const name of Object.keys(this.filters)) {
+            const v = this.filters[name].values;
+            for (const k of Object.keys(v))
+                row[prefix + k] = v[k];
+        }
+    }
+    details() {
+        const filters = {};
+        for (const k of Object.keys(this.filters)) {
+            const f = this.filters[k];
+            if (this.exiting ? f.exit : f.entry)
+                filters[k] = f.details(this.exiting);
+        }
+        return {Action: this.exiting ? 'Exit' : 'Entry', Filters: filters};
+    }
+}
+
+class Study_EntryEMA {
+    constructor(o, side) {
+        this.n = MarketTrendParameters.flag(o, 'UseEntryEMA') ? MarketTrendParameters.period(o, 'EntryEMALength', 5) : 0;
+        this.back = this.n ? MarketTrendParameters.period(o, 'EntryEMASlopeLookback', 2, 0) : 0;
+        this.side = side;
+        this.count = 0;
+        this.ema = 0;
+        this.history = [];
+        this.pass = false;
+    }
+    update(close) {
+        if (!this.n)
+            return;
+        if (this.count < this.n) {
+            this.ema += close;
+            if (++this.count < this.n)
+                return;
+            this.ema /= this.n;
+        } else
+            this.ema += (close - this.ema) * 2 / (this.n + 1);
+        this.pass = this.side * (close - this.ema) > 0;
+        if (this.back) {
+            this.pass =
+                this.pass && this.history.length === this.back && this.side * (this.ema - this.history[0]) > 0;
+            MarketTrendEfs.pushWindow(this.history, this.ema, this.back);
+        }
+    }
+}
+
+class Study_MarketTrend {
+    constructor(p, groups) {
+        this.single = p.Trend.Tag;
+        this.side = this.signal = 0;
+    }
+    update(groups, row) {
+        const previous = this.side, g = groups[this.single];
+        this.side = g ? g.trend || 0 : 0;
+        if (this.signal) { if (this.side !== this.signal) this.signal = 0; }
+        else if (this.side && previous !== this.side) this.signal = this.side;
+        row.MT_SIDE = row.MT_Trigger = this.side;
+        row.MT_SIGNAL = this.signal;
+    }
+}
+
+class StudyCollection {
+    constructor(p, sourceSeconds) {
+        this.groups = Object.create(null);
+        for (const config of [p.Trend]) {
+            const g = new Study_TrendGroup(config);
+            if (sourceSeconds && g.seconds && g.seconds % sourceSeconds !== 0)
+                throw new Error('Trend interval must be a multiple of chart interval');
+            this.groups[g.tag] = g;
+        }
+        this.marketTrend = new Study_MarketTrend(p, this.groups);
+        this.previousMarketTrend = null;
+        this.previousGroups = {};
+        this.studies = [{}, {}, {}];
+        this.lastBar = null;
+    }
+    Calc(b) {
+        const newBar = !this.lastBar || this.lastBar.time !== b.time;
+        if (this.lastBar && b.time < this.lastBar.time)
+            throw new Error('Reload MarketTrend after a historical rewind');
+        if (newBar) {
+            this.studies.pop();
+            this.studies.unshift({});
+            this.previousMarketTrend = MarketTrendEfs.copyState(this.marketTrend);
+        } else
+            this.marketTrend = MarketTrendEfs.copyState(this.previousMarketTrend);
+        const row = {};
+        for (const k of Object.keys(this.groups)) {
+            let g = this.groups[k];
+            if (g.seconds) {
+                if (newBar)
+                    g.begin(this.lastBar, b);
+            } else {
+                if (newBar)
+                    this.previousGroups[k] = MarketTrendEfs.copyState(g);
+                else
+                    g = this.groups[k] = MarketTrendEfs.copyState(this.previousGroups[k]);
+                g.changed = g.fresh = false;
+                g.complete(b);
+            }
+            g.output(row);
+        }
+        this.marketTrend.update(this.groups, row, b);
+        this.lastBar = b;
+        this.studies[0] = row;
+        return row;
+    }
+}
+
+class Strategy {
+    constructor(studyCollection, qty, qtyPct, aum, multiplier, app = MarketTrendEfs.instance) {
+        this.app = app;
+        this.label = "";
+        this.qty = qty;
+        this.qtyPct = qtyPct;
+        this.aum = aum;
+        this.multiplier = multiplier;
+
+        this.studyCollection = studyCollection;
+        this.periods = this.studyCollection ? this.studyCollection.periods : null;
+
+        // main Side for the strategy. 0 means no signal, != 0 means either long or short depending on the sign
+        this.strategyVars = [{side: 0, stopPrice: 0}, {side: 0, stopPrice: 0}];
+
+        // counter of number of bars this strategy was activeStrategies
+        this.sideDefsList = [];
+        this.sideDefsMap = {};
+
+        this.barState = getBarState();
+        this.vars = [];
+        this.lastTrade = null;
+
+        this.canReinvestAUM = false;
+    }
+
+    get cSide() {
+        return this.strategyVars[0].side == null ? 0 : this.strategyVars[0].side;
+    }
+
+    set cSide(val) {
+        this.strategyVars[0].side = val;
+    }
+
+    get pSide() {
+        return this.strategyVars[1].side == null ? 0 : this.strategyVars[1].side;
+    }
+
+    set pSide(val) {
+        this.strategyVars[1].side = val;
+    }
+
+    get cStopPrice() {
+        return this.strategyVars[0].stopPrice == null ? 0 : this.strategyVars[0].stopPrice;
+    }
+
+    set cStopPrice(val) {
+        this.strategyVars[0].stopPrice = val;
+    }
+
+    get pStopPrice() {
+        return this.strategyVars[1].stopPrice == null ? 0 : this.strategyVars[1].stopPrice;
+    }
+
+    set pStopPrice(val) {
+        this.strategyVars[1].stopPrice = val;
+    }
+
+    InitSideDefs(sideDefs) {
+        // add initializations of stats and create a Map for easy access of the side
+        this.sideDefsMap = {};
+        this.sideDefsList = [];
+        sideDefs.forEach(sideDef => {
+            // add stats
+            sideDef['barCounter'] = 0;
+            sideDef['barFreq'] = 0;
+            sideDef['periods'] = [];
+            // add financial info
+            sideDef['openPL'] = 0;
+            sideDef['closePL'] = 0;
+            sideDef['qty'] = 0;
+            sideDef['tradeVal'] = 0;
+            //
+            this.sideDefsMap[`${sideDef.side}`] = sideDef;
+            this.sideDefsList.push(sideDef);
+        });
+    }
+    PreOperations(trackData) {
+        this.lastTrade = null;
+    }
+
+    Calc(trade, trackData) {
+        this.barState = getBarState();
+        if (this.barState === BARSTATE_NEWBAR) {
+            this.strategyVars.pop();
+            this.strategyVars.unshift({side: 0, stopPrice: 0});
+            this.vars.pop();
+            this.vars.unshift({});
+        }
+        this.vars[0] = JSON.parse(JSON.stringify(this.vars[1]));	// deep copy
+        this.strategyVars[0].side = this.strategyVars[1].side;
+        this.strategyVars[0].stopPrice = this.strategyVars[1].stopPrice;
+        this.ResetSwitches(trackData);
+        if (this.cSide === 0) {
+            this.CheckStartSignal(trackData);
+        } else {
+            this.CheckEndSignal(trade, trackData);
+        }
+        this.PostOp(trackData);
+    }
+
+    FinCalc(finData, isNewBar) {
+        // 1- update all stats in all sides
+        if (finData == null) {
+            finData = {side: undefined, qtyDeal: 0, valueDeal: 0, fillPrice: 0, orderTag: ""}
+        }
+        // Update and aggregate in the original side order in one pass.
+        // Do not skip inactive sides: preserve all existing accounting semantics.
+        const sideDef = {barCounter: 0, barFreq: 0, qty: 0, openPL: 0, closePL: 0};
+        let sideDefAll = null;
+        for (let i = 0; i < this.sideDefsList.length; i++) {
+            const barStatObj = this.sideDefsList[i];
+            if (barStatObj.side === 'ALL') {
+                sideDefAll = barStatObj;
+                continue;
+            }
+            this.UpdateSideCumulativeValues(barStatObj, finData.side, finData.qtyDeal, finData.valueDeal, finData.orderTag, isNewBar);
+            sideDef.barCounter += barStatObj.barCounter;
+            sideDef.barFreq += barStatObj.barFreq;
+            sideDef.openPL += barStatObj.openPL;
+            sideDef.closePL += barStatObj.closePL;
+            sideDef.qty += barStatObj.qty;
+        }
+        if (sideDefAll) {
+            sideDefAll.barCounter = sideDef.barCounter;
+            sideDefAll.barFreq = sideDef.barFreq;
+            sideDefAll.openPL = sideDef.openPL;
+            sideDefAll.closePL = sideDef.closePL;
+            sideDefAll.qty = sideDef.qty;
+        }
+
+        // this needs to be revisited for DrawBars logic
+        if (isNewBar && this.cSide !== 0) {
+            const barStatObj = this.sideDefsMap[`${this.cSide}`];
+            if (barStatObj) {
+                const openPrice = (finData.orderTag && finData.fillPrice && finData.orderTag === 'OPEN') ? finData.fillPrice : 0;
+                const closePrice = (finData.orderTag && finData.fillPrice && finData.orderTag === 'CLOSE') ? finData.fillPrice : 0;
+                barStatObj.barCounter++;
+                if (this.pSide === 0) {
+                    barStatObj.barFreq++;
+                    barStatObj.periods.push({
+                        startBar: getCurrentBarIndex(),
+                        endBar: getCurrentBarIndex(),
+                        openPrice: openPrice,
+                        closePrice: closePrice,
+                        high: high(0),
+                        low: low(0)
+                    });
+                } else {
+                    barStatObj.periods[barStatObj.periods.length - 1].endBar = getCurrentBarIndex();
+                    if (openPrice > 0) {
+                        barStatObj.periods[barStatObj.periods.length - 1].openPrice = openPrice;
+                    }
+                    if (closePrice > 0) {
+                        barStatObj.periods[barStatObj.periods.length - 1].closePrice = closePrice;
+                    }
+                }
+            }
+        }
+    }
+
+    UpdateSideCumulativeValues(barStatObj, side, iQty, iTradeVal, orderTag, isNewBar) {
+        const isClose = orderTag === 'CLOSE';
+        const isThisSide = side && `${side}` === barStatObj.side;
+        const qty = iQty != null && isThisSide ? iQty : 0;
+        const tradeVal = iTradeVal != null && isThisSide ? iTradeVal : 0;
+
+        // if (!isThisSide) {
+        // return;
+        // }
+        const markPrice = isNewBar ? this.app.pClose : this.app.cClose;
+        if (isNewBar) {
+            barStatObj.qty += qty;
+            barStatObj.tradeVal += tradeVal;
+            //barStatObj.closePL = barStatObj.qty === 0 && isSideChanged ? barStatObj.tradeVal : barStatObj.closePL;
+            barStatObj.openPL = barStatObj.qty === 0 ? 0 : (markPrice * this.multiplier * barStatObj.qty) + (barStatObj.tradeVal);
+            barStatObj.closePL += isClose ? barStatObj.tradeVal : 0;
+            barStatObj.tradeVal = isClose ? 0 : barStatObj.tradeVal;
+        }
+    }
+
+    CheckStartSignal(trackData) {
+        if (this.cSide === 0) {
+            this.cSide = this.CanOpen(trackData);
+            this.cSide = this.cSide == null ? 0 : this.cSide;
+            if (this.cSide !== 0) {
+                this.cStopPrice = 0;
+            }
+        }
+        return this.cSide;
+    }
+
+    CheckEndSignal(trade, trackData) {
+        this.cStopPrice = 0;
+        if (this.cSide !== 0) {
+            this.cStopPrice = this.CanClose(trade, trackData);
+            this.cStopPrice = this.cStopPrice == null ? 0 : this.cStopPrice;
+            if (this.cStopPrice > 0) {
+                this.cSide = 0;
+            }
+        }
+        return this.cStopPrice;
+    }
+
+    OpenTrade(trackData) {
+        if (this.cSide !== 0) {
+            // we are looking at the prices from previous bar since the signal (Side != 0) occurred in the previous bar
+            const cHigh = high(-1);
+            const cLow = low(-1);
+            const cClose = close(-1);
+            const cHLC = (cHigh + cLow + cClose) / 3.0;
+
+            const cTrackData = trackData[1];
+
+            let dealQty = this.qty > 0 ? this.qty : 0;
+            //const maxQty = Math.ceil(this.aum / this.multiplier / cHLC);
+            const cNnet = cTrackData.cumulativeData.dealClosePL + cTrackData.cumulativeData.dealOpenPL + cTrackData.cumulativeData.dealCommission;
+            const aum = this.canReinvestAUM ? this.aum + cNnet : this.aum;
+
+            if (dealQty === 0 && this.qtyPct > 0 && this.qtyPct <= 1.0) {
+                //dealQty = Math.ceil(((this.aum /*+ cNnet*/) * this.qtyPct) / this.multiplier / cHLC);
+                dealQty = Math.ceil((aum * this.qtyPct) / this.multiplier / cHLC);
+            }
+
+            if (dealQty !== 0) {
+                const posSign = this.cSide > 0 ? 1 : -1;
+                return {
+                    id: -1,
+                    rawTime: cTrackData.rawTime,
+                    strategy: this.label,
+                    side: this.cSide,
+                    orderTag: "OPEN",
+                    orderType: "MARKET",
+                    qty: posSign * dealQty,
+                    price: 0,
+                    tradeStatus: "NEW",
+                    fillQty: 0,
+                    fillPrice: 0,
+                    lastRawTime: cTrackData.rawTime,
+                };
+            }
+        }
+
+        return null;
+    }
+
+    LimitPrice(trade, _trackData) {
+        // if Close price already determined, just update price
+        if (trade && trade.price && trade.price > 0) {
+            return close(-1);
+        }
+        return this.cStopPrice;
+    }
+
+    OnFilled(trade, trackData) {
+        this.lastTrade = JSON.parse(JSON.stringify(trade));
+        if (trade.orderTag === "OPEN") {
+            return this.OnFilledOpen(trade, trackData);
+        } else if (trade.orderTag === "CLOSE") {
+            return this.OnFilledClose(trade, trackData);
+        }
+        return null;
+    }
+
+    OnFilledOpen(trade, trackData) {
+        const newTrade = {...trade};
+        newTrade.id = -1;
+        newTrade.rawTime = trackData[0].rawTime;
+        newTrade.orderTag = "CLOSE";
+        newTrade.orderType = "LIMIT";
+        newTrade.qty = -trade.qty;
+        newTrade.price = 0;
+        newTrade.tradeStatus = "NEW";
+        newTrade.fillQty = 0;
+        newTrade.fillPrice = 0;
+        newTrade.lastRawTime = trackData[0].rawTime;
+        return newTrade;
+    }
+
+    OnFilledClose(trade, trackData) {
+        this.cSide = 0;
+        return null;
+    }
+
+    // Override GetMonitorVar
+    // ---------
+    GetMonitorVar() {
+        return {};
+    }
+
+    // OVERRIDE ResetSwitches
+    // --------
+    ResetSwitches(_trackData) {
+        // to be implemented by the derived class
+    }
+
+    // OVERRIDE CanOpen
+    // --------
+    CanOpen(_trackData) {
+        return 0;
+    }
+
+    // OVERRIDE CanClose
+    // --------
+    CanClose(_trade, _trackData) {
+        return 0;
+    }
+
+    // OVERRIDE PostOp
+    // --------
+    PostOp(_trackData) {
+        // to be implemented by the derived class
+    }
+}
+
+class TradeEngine {
+    constructor(aum, multiplier, commission, dataFilename = "", compactMode = true, canReinvestAUM = false) {
+        this.canReinvestAUM = canReinvestAUM;  // future use... this will allow AUM to be reinvested in the strategy
+        this.compactMode = compactMode;
+        this.activeTrades = [];
+        this.completedTrades = [];
+        this.strategies = [];
+        this.dataFilename = dataFilename;
+        this.cumulativeData = {
+            dealQty : 0,
+            dealVal : 0,
+            dealCommission : 0,
+            dealClosePL : 0,
+            dealOpenPL : 0,
+            prevDealQty : 0
+        };
+
+        this.awayAdj = 0;
+        this.aum = aum;
+        this.multiplier = multiplier;
+        this.commission = commission;
+        this.trackData = [{}, {}];
+        this.tradeId = 1;
+        this.NAV = 100;
+        this.NAVMax = 100;
+        // this.NAVDrawDown = (this.NAV / this.NAVMax - 1) * 100 ;
+        this.NAVDrawDown = (this.NAV / this.NAVMax) ;
+        this.MaxDrawDown = 0;
+        this.canResetNAV_Trade = false;
+
+        this.NAV_Trade = this.NAV;
+        this.NAV_TradeMax = 100;
+        this.NAV_TradeDrawDown = 0;
+        this.NAV_TradeMaxDrawDown = 0;
+
+        this.net = 0;
+        this.totalBars = 0;
+
+        this.fileHandle = null
+        this.WriteHeader();
+
+        this.started = false;
+
+        // data output params
+        this.openTrade = null;
+        this.lastCloseNet = null;
+    }
+
+    get IsStarted() {
+        return this.started;
+    }
+
+    get IsCompactMode() {
+        return this.compactMode;
+    }
+
+    ProcessOrder() {
+        this.started = true;
+        const barState = getBarState();
+
+        this.strategies.forEach(strategy => {
+            // PreOps
+            strategy.PreOperations(this.trackData);
+        });
+
+        if (barState === BARSTATE_NEWBAR) {
+            this.totalBars++;
+            this.trackData.pop();
+            this.trackData.unshift({
+                rawTime: rawtime(0)
+                , qtyDeal: 0
+                , valueDeal: 0
+                , commissionDeal: 0
+                , strategyFin: {}
+                , cumulativeData: this.cumulativeData
+            });
+
+            if (!this.trackData[0].cumulativeData || !this.trackData[1].cumulativeData) {
+                return;   // require two bars at least
+            }
+            // Handle any outstanding operation from previous bar before start
+            // of new bar
+            this.OpenTrades();
+            this.HandleActiveTrades();
+            this.UpdateActiveTrades();
+            this.UpdateCumulativeValues(this.trackData[0].qtyDeal, this.trackData[0].valueDeal, this.trackData[0].commissionDeal);
+            this.net = this.cumulativeData.dealClosePL + this.cumulativeData.dealOpenPL + this.cumulativeData.dealCommission;
+            this.NAV = (this.aum + this.net) * 100.0 / this.aum;
+            this.NAVMax = this.NAV > this.NAVMax ? this.NAV : this.NAVMax;
+            // this.NAVDrawDown = (this.NAV / this.NAVMax - 1) * 100 ;
+            // this.MaxDrawDown = this.NAVDrawDown < this.MaxDrawDown ? this.NAVDrawDown : this.MaxDrawDown;
+            this.NAVDrawDown = this.canReinvestAUM ? (this.NAV / this.NAVMax - 1) * 100 : (this.NAV - this.NAVMax);
+            this.MaxDrawDown = this.NAVDrawDown < this.MaxDrawDown ? this.NAVDrawDown : this.MaxDrawDown;
+            if (this.canResetNAV_Trade) {
+                this.NAV_Trade = this.NAV;
+                this.NAV_TradeMax = this.NAV_Trade > this.NAV_TradeMax ? this.NAV_Trade : this.NAV_TradeMax;
+                this.NAV_TradeDrawDown = this.canReinvestAUM ? (this.NAV_Trade / this.NAV_TradeMax - 1) * 100 : (this.NAV_Trade - this.NAV_TradeMax);
+                this.NAV_TradeMaxDrawDown = this.NAV_TradeDrawDown < this.NAV_TradeMaxDrawDown ? this.NAV_TradeDrawDown : this.NAV_TradeMaxDrawDown;
+                this.canResetNAV_Trade = false;
+            }
+
+            this.strategies.forEach(strategy => strategy.FinCalc(this.trackData[0].strategyFin[strategy.label], true));  // touch all strategies
+
+            this.DumpData();
+        }
+        else {
+            this.UpdateCumulativeValuesLive();
+        }
+        this.strategies.forEach(strategy => {
+            // find the trade for this strategy from this.activeTrades just return the first trade
+            const trade = this.activeTrades.find(t => t.strategy === strategy.label && t.orderTag === "CLOSE");
+            strategy.Calc(trade, this.trackData);
+        });  // touch all strategies
+    }
+
+    OpenTrades() {
+        const activeStrategies = this.CompileActiveStrategies();
+        this.strategies.forEach(strategy =>
+        {
+            const hasOrder = activeStrategies.find(s => s === strategy.label);
+            if (!hasOrder)
+            {
+                const newOrder = strategy.OpenTrade(this.trackData);
+                if (newOrder != null)
+                {
+                    newOrder.id = this.tradeId++;
+                    this.activeTrades.push(newOrder);
+                    activeStrategies.push(newOrder.strategy);
+                }
+            }
+        });
+    }
+
+    HandleActiveTrades() {
+        const cClose = close(-1);
+
+        for (let ndx = 0; ndx < this.activeTrades.length; ndx++)
+        {
+            const trade = this.activeTrades[ndx];
+            const strategy = this.FindStrategy(trade.strategy);
+
+            if (!strategy) {
+                continue;
+            }
+
+            // update order price
+            // -----------------------
+            if (trade.tradeStatus === "NEW")
+            {
+                if (trade.orderType === "LIMIT" || trade.orderType === "STOP")
+                {
+                    const oldPrice = trade.price;
+                    let price = strategy.LimitPrice(trade, this.trackData);
+                    price = price === null || price === 0 ? null : price;
+                    if (price != null && oldPrice !== price)
+                    {
+                        trade.price = price;
+                    }
+                }
+                else if (trade.orderType === "MARKET")
+                {
+                    const oldPrice = trade.price;
+                    let price = trade.price === 0 ? null : trade.price;
+                    // follow market - adjust prices
+                    if (trade.qty < 0)  // short
+                    {
+                        const lowerPrice = cClose + this.awayAdj;
+                        price = price == null || price > lowerPrice ? lowerPrice : price;
+                    }
+                    else  // long
+                    {
+                        const upperPrice = cClose - this.awayAdj;
+                        price = price == null || price < upperPrice ? upperPrice : price;
+                    }
+                    if (price != null && oldPrice !== price)
+                    {
+                        trade.price = price;
+                    }
+                }
+            }
+        }
+    }
+
+    UpdateActiveTrades() {
+        const cLow = low(-1); // -1 means execuation immediatly on close(-1), 0 means execuationthe low(0) must be Below Close(-1) for long
+        const cHigh = high(-1);
+
+        // Go through the completedTrades and update the TradeOrderRS records
+        const tmpCompletedTrades = [];
+        this.activeTrades.forEach(trade =>
+        {
+            if (trade.price != null && trade.price > 0)
+            {
+                // check if trade is filled
+                if ((trade.orderType === "STOP" && trade.qty < 0 && trade.price >= cLow)
+                    || (trade.orderType !== "STOP" && trade.qty < 0 && trade.price <= cHigh)
+                    || (trade.orderType !== "STOP" && trade.qty > 0 && trade.price >= cLow)
+                    || (trade.orderType === "STOP" && trade.qty > 0 && trade.price <= cHigh))
+                {
+                    trade.fillPrice = trade.price;
+                    trade.fillQty = trade.qty;
+                    trade.tradeStatus = "FILLED";
+                    trade.lastRawTime = this.trackData[0].rawTime;
+
+                    const tradeVal = -1.0 * trade.fillPrice * trade.qty * this.multiplier;
+                    this.trackData[0].qtyDeal += trade.qty;
+                    this.trackData[0].valueDeal += tradeVal;
+                    this.trackData[0].commissionDeal += -Math.abs(trade.qty * this.commission);
+                    this.trackData[0].strategyFin[trade.strategy] = {
+                        qtyDeal: trade.qty,
+                        valueDeal: tradeVal,
+                        fillPrice: trade.fillPrice,
+                        orderTag: trade.orderTag,
+                        side: trade.side
+                    }
+                    if (trade.orderTag === "CLOSE") {
+                        this.canResetNAV_Trade = true;
+                    }
+                    tmpCompletedTrades.push(trade);
+                }
+            }
+        });
+        tmpCompletedTrades.forEach(trade =>
+        {
+            const strategy = this.FindStrategy(trade.strategy);
+            if (strategy != null)
+            {
+                const newOrder = strategy.OnFilled(trade, this.trackData);
+                if (newOrder != null)
+                {
+                    newOrder.id = this.tradeId++;
+                    this.activeTrades.push(newOrder);
+                }
+            }
+            this.activeTrades = this.activeTrades.filter(t => t.id !== trade.id);
+        });
+        if (this.dataFilename !== "" && // there is no point of keeping completed trades if there is no need to create a data dump
+            tmpCompletedTrades.length > 0) {
+            this.completedTrades.push(...tmpCompletedTrades);
+        }
+    }
+
+    CompileActiveStrategies() {
+        const activeStrategies = [];
+        this.activeTrades.forEach(trade =>
+        {
+            if (!activeStrategies.find(s => s === trade.strategy))
+            {
+                activeStrategies.push(trade.strategy);
+            }
+        });
+        return activeStrategies;
+    }
+
+    FindStrategy(label) {
+        return this.strategies.find(strategy => strategy.label === label);
+    }
+
+    UpdateCumulativeValues(qty, tradeVal, commission) {
+        this.cumulativeData.dealQty += qty;
+        this.cumulativeData.dealVal += tradeVal;
+        this.cumulativeData.dealCommission += commission;
+        this.cumulativeData.dealClosePL = this.cumulativeData.dealQty === 0 && this.cumulativeData.prevDealQty !== 0 ? this.cumulativeData.dealVal : this.cumulativeData.dealClosePL;
+        this.cumulativeData.dealOpenPL = this.cumulativeData.dealQty === 0 ? 0 : (close(-1) * this.multiplier * this.cumulativeData.dealQty) + (this.cumulativeData.dealVal - this.cumulativeData.dealClosePL);
+        this.cumulativeData.prevDealQty = this.cumulativeData.dealQty;
+    }
+    UpdateCumulativeValuesLive() {
+        this.cumulativeData.dealOpenPL = this.cumulativeData.dealQty === 0 ? 0 : (close(0) * this.multiplier * this.cumulativeData.dealQty) + (this.cumulativeData.dealVal - this.cumulativeData.dealClosePL);
+        this.net = this.cumulativeData.dealClosePL + this.cumulativeData.dealOpenPL + this.cumulativeData.dealCommission;
+        this.NAV = (this.aum + this.net) * 100.0 / this.aum;
+        this.NAVMax = this.NAV > this.NAVMax ? this.NAV : this.NAVMax;
+        // this.NAVDrawDown = (this.NAV / this.NAVMax - 1) * 100 ;
+        // this.MaxDrawDown = this.NAVDrawDown < this.MaxDrawDown ? this.NAVDrawDown : this.MaxDrawDown;
+        this.NAVDrawDown = this.canReinvestAUM ? (this.NAV / this.NAVMax - 1) * 100 : (this.NAV - this.NAVMax);
+        this.MaxDrawDown = this.NAVDrawDown < this.MaxDrawDown ? this.NAVDrawDown : this.MaxDrawDown;
+
+    }
+
+    GetAllStrategyParams() {
+        let paramMap = {};
+        this.strategies.forEach(strategy => paramMap = Object.assign({}, paramMap, strategy.GetMonitorVar()));
+        return paramMap;
+    }
+
+    GetAllStrategySides() {
+        let sideMap = {};
+        this.strategies.forEach(strategy => {
+            let statColor = strategy.sideDefsList[`${strategy.cSide}`] ? strategy.sideDefsList[`${strategy.cSide}`].color : Color.white;
+            statColor = statColor ? statColor : Color.white;
+            sideMap[`${strategy.label}_Side`] = {value: strategy.cSide, color: statColor, isText: true};
+        });
+        return sideMap;
+    }
+
+    GetAllStrategyStats() {
+        const statMap = {TotalBars: {value: this.totalBars, isText: true}};
+        const totalBars = this.totalBars === 0 ? 1 : this.totalBars;
+        this.strategies.forEach(strategy => {
+            strategy.sideDefsList.forEach(sideDef => {
+                const enabled = sideDef.enable != null ? sideDef.enable : true;
+                if (enabled) {
+                    let sideTag = `_${sideDef.side}`;
+                    if (sideDef.side === 'ALL') {
+                        sideTag = '';
+                    }
+                    if (this.IsCompactMode) {
+                        statMap[`${strategy.label}${sideTag}_bar_Frq`] = {value: `${sideDef.barCounter}_${sideDef.barFreq}`, color: sideDef.color, isText: true};
+                        statMap[`${strategy.label}${sideTag}_ClosePL`] = {value: sideDef.closePL.toFixed(2), color: sideDef.color, isText: true};
+                    }
+                    else {
+                        statMap[`${strategy.label}${sideTag}_Bars`] = {value: sideDef.barCounter, color: sideDef.color, isText: true};
+                        statMap[`${strategy.label}${sideTag}_Perc`] = {value: sideDef.barCounter / totalBars, color: sideDef.color, isText: true};
+                        statMap[`${strategy.label}${sideTag}_Freq`] = {value: sideDef.barFreq, color: sideDef.color, isText: true};
+                        statMap[`${strategy.label}${sideTag}_Qty`] = {value: sideDef.qty, color: sideDef.color, isText: true};
+                        statMap[`${strategy.label}${sideTag}_OpenPL`] = {value: sideDef.openPL.toFixed(2), color: sideDef.color, isText: true};
+                        statMap[`${strategy.label}${sideTag}_ClosePL`] = {value: sideDef.closePL.toFixed(2), color: sideDef.color, isText: true};
+                    }
+                }
+                else if (!enabled && sideDef.side === 'ALL') {
+                    statMap[`${strategy.label}_Bars`] = {value: sideDef.barCounter, color: sideDef.color, isText: true};
+                }
+            });
+        });
+        return statMap;
+    }
+
+    GetAllStrategyTradeData() {
+        // find the trade for this strategy from this.activeTrades just return the first trade
+        const tradeMap = {};
+        this.strategies.forEach(strategy => {
+            if (strategy.lastTrade) {
+                tradeMap[`${strategy.label}_TradePrice`] = {value: strategy.lastTrade.price.toFixed(2), color: Color.white, isText: true};
+            }
+            else {
+                tradeMap[`${strategy.label}_TradePrice`] = {value: 0, color: Color.white, isText: true};
+            }
+        });
+        return tradeMap;
+    }
+
+    GetCumulativeData() {
+        const finColor = Color.RGB(255, 133, 133);
+        if (this.IsCompactMode) {
+            return {
+                NetPOS: {value: this.cumulativeData.dealQty, color: finColor, isText: true},
+                NetClosePL: {value: this.cumulativeData.dealClosePL.toFixed(2), color: finColor, isText: true},
+                NetOpenPL: {value: this.cumulativeData.dealOpenPL.toFixed(2), color: finColor, isText: true},
+                Net: {value: this.net.toFixed(2), color: finColor, isText: true},
+                NAV: {value: this.NAV.toFixed(2), color: finColor, isText: true},
+                NAVMax: {value: this.NAVMax.toFixed(2), color: finColor, isText: true},
+                NAVDrawDown: {value: this.NAVDrawDown.toFixed(2), color: finColor, isText: true},
+                MaxDrawDown: {value: this.MaxDrawDown.toFixed(2), color: finColor, isText: true},
+                NAV_Trade: {value: this.NAV_Trade.toFixed(2), color: finColor, isText: true},
+                NAV_TradeMax: {value: this.NAV_TradeMax.toFixed(2), color: finColor, isText: true},
+                NAV_TradeDrawDown: {value: this.NAV_TradeDrawDown.toFixed(2), color: finColor, isText: true},
+                NAV_TradeMaxDrawDown: {value: this.NAV_TradeMaxDrawDown.toFixed(2), color: finColor, isText: true}
+            };
+        }
+        return {
+            NetPOS: {value: this.cumulativeData.dealQty, color: finColor, isText: true},
+            NetValue: {value: this.cumulativeData.dealVal.toFixed(2), color: finColor, isText: true},
+            NetCommission: {value: this.cumulativeData.dealCommission.toFixed(2), color: finColor, isText: true},
+            NetClosePL: {value: this.cumulativeData.dealClosePL.toFixed(2), color: finColor, isText: true},
+            NetOpenPL: {value: this.cumulativeData.dealOpenPL.toFixed(2), color: finColor, isText: true},
+            Net: {value: this.net.toFixed(2), color: finColor, isText: true},
+            NAV: {value: this.NAV.toFixed(2), color: finColor, isText: true},
+            NAVMax: {value: this.NAVMax.toFixed(2), color: finColor, isText: true},
+            NAVDrawDown: {value: this.NAVDrawDown.toFixed(2), color: finColor, isText: true},
+            MaxDrawDown: {value: this.MaxDrawDown.toFixed(2), color: finColor, isText: true},
+            NAV_Trade: {value: this.NAV_Trade.toFixed(2), color: finColor, isText: true},
+            NAV_TradeMax: {value: this.NAV_TradeMax.toFixed(2), color: finColor, isText: true},
+            NAV_TradeDrawDown: {value: this.NAV_TradeDrawDown.toFixed(2), color: finColor, isText: true},
+            NAV_TradeMaxDrawDown: {value: this.NAV_TradeMaxDrawDown.toFixed(2), color: finColor, isText: true}
+        };
+    }
+
+    GetAllOutputData() {
+        const acumData = this.GetCumulativeData();
+        const sideData = this.GetAllStrategySides();
+        const statsData = this.GetAllStrategyStats();
+        const tradeData = this.GetAllStrategyTradeData();
+        const paramsData = this.GetAllStrategyParams();
+        return Object.assign({}, acumData, sideData, statsData, tradeData, paramsData);
+    }
+
+    WriteHeader() {
+        if (this.dataFilename !== "") {
+            this.fileHandle = new File(`${this.dataFilename}`);
+            if (this.fileHandle) {
+                this.fileHandle.open( "wt" );
+                this.fileHandle.writeln("OpenDate,OpenTime,OpenPrice,CloseDate,CloseTime,ClosePrice,Side,Qty,Time in Deal, Trade P&L, Total P&L, NAV, NAVMax, NAVDrawDown, MaxDrawDown, NAV_Trade, NAV_TradeMax, NAV_TradeDrawDown, NAV_TradeMaxDrawDown ");
+                this.fileHandle.flush();
+            }
+        }
+    }
+
+    // this.fileHandle.writeln("OpenDate,OpenTime,Strategy,Side,OrderTag,OrderType,Qty,Price,Total P&L, NAV");
+    // orderTrade.id
+    // id: -1,
+    // rawTime: cTrackData.rawTime,
+    // strategy: this.label,
+    // side: this.cSide,
+    // orderTag: "OPEN",
+    // orderType: "MARKET",
+    // qty: posSign * dealQty,
+    // price: 0,
+    // tradeStatus: "NEW",
+    // fillQty: 0,
+    // fillPrice: 0,
+    // lastRawTime: cTrackData.rawTime,
+    DumpData() {
+        if (this.completedTrades.length > 0 && this.dataFilename !== "" && this.fileHandle) {
+            // compile CSV line of trades
+
+            for (let ndx = 0; ndx < this.completedTrades.length; ndx++) {
+                const trade = this.completedTrades[ndx];
+                if (trade.orderTag === 'OPEN') {
+                    this.openTrade = trade;
+                }
+                else {
+                    const closeTrade = trade;
+                    // I already have openTrade, and trade (closeTrade)
+                    const openTime = TradeEngine.ConvertEpochToLocal(this.openTrade.lastRawTime);
+                    const closeTime = TradeEngine.ConvertEpochToLocal(closeTrade.lastRawTime);
+                    const dTime = (closeTrade.lastRawTime - this.openTrade.lastRawTime)/60;
+                    const tradePL = this.net - (this.lastCloseNet == null ? 0 : this.lastCloseNet);
+                    const line = `${openTime},${this.openTrade.fillPrice},${closeTime},${closeTrade.fillPrice},${this.openTrade.side},${this.openTrade.fillQty},${dTime},${tradePL},${this.net},${this.NAV},${this.NAVMax},${this.NAVDrawDown},${this.MaxDrawDown},${this.NAV_Trade},${this.NAV_TradeMax},${this.NAV_TradeDrawDown},${this.NAV_TradeMaxDrawDown}`;
+                    this.fileHandle.writeln(line);
+                    this.fileHandle.flush();
+                    this.lastCloseNet = this.net;
+                    // this.lastCloseWinning = this.net;
+                    // this.lastCloseLosing = this.net;
+                }
+            }
+            // this.completedTrades.forEach(trade => {
+            // if (trade.orderTag === 'OPEN') {
+            // openTrade = trade;
+            // }
+            // else {
+            // // I already have openTrade, and trade (closeTrade)
+            // const openTime = TradeEngine.ConvertEpochToLocal(openTrade.lastRawTime);
+            // const closeTime = TradeEngine.ConvertEpochToLocal(trade.lastRawTime);
+            // let line = `${openTime},${openTrade.fillPrice},${trade.side},${trade.orderTag},${trade.orderType},${trade.fillQty},${trade.fillPrice}`;
+            // line += `,${this.net},${this.NAV}`;
+            // this.fileHandle.writeln(line);
+            // this.fileHandle.flush();
+            // }
+            // });
+            this.completedTrades = [];
+        }
+
+    }
+
+    CloseDataFile() {
+        if (this.dataFilename !== "" && this.fileHandle) {
+            this.fileHandle.close();
+        }
+    }
+
+    static ConvertEpochToLocal(epochTime) {
+        const date = new Date(epochTime * 1000); // Convert to milliseconds
+        return date.toLocaleString();  // Returns local time (adjusted for DST)
+    }
+
+}
+
+class StrategyMT extends Strategy {
+
+    constructor(studyCollection, qty, qtyPct, aum, multiplier, app = MarketTrendEfs.instance) {
+        super(studyCollection, qty, qtyPct, aum, multiplier, app);
+        this.label = StrategyMT.Label();
+
+        // Initialize the sides in this strategy
+        const enableSideStats = false;
+        const sideDefs = [
+            { side: "ALL", color: Color.RGB(255, 255, 0), enable: true}  // cumulative stats
+            ,{ side: "10.0", color: Color.RGB(0, 255,255), enable: enableSideStats}
+            ,{ side: "-10.0", color: Color.RGB(255, 50, 255), enable: enableSideStats}
+        ];
+        this.InitSideDefs(sideDefs);
+
+        this.vars = [{}, {}];
+    }
+
+    // Override the method canOpen from Strategy. This is called every tick to check if a trade can be opened
+    // This method returns the Side (this.cSide will be updated). Side != 0 indicates that there is signal
+    CanOpen(trackData) {
+        const cStudy = this.studyCollection.studies[0];
+        return cStudy[`MT_SIDE`];
+    }
+
+    // Override the method canClose from Strategy
+    CanClose(trade, trackData) {
+        const side = this.studyCollection.studies[0].MT_SIDE;
+        if (side * this.cSide <= 0) return this.app.cClose;
+        return 0;
+    }
+
+    static Label() {
+        return "MT";
+    }
+    GetMonitorVar() {
+        const cStudy = this.studyCollection.studies[0];
+        const varsToMonitor = {};
+        varsToMonitor[`MT_SIDE`] = {value: cStudy[`MT_SIDE`], enable: true, isText: true};
+        return varsToMonitor;
+    }
+}
+
+function preMain() { return MarketTrendEfs.instance.preMain(); }
+function main(ParametersJSON) { return MarketTrendEfs.instance.main(ParametersJSON); }
+function postMain() { return MarketTrendEfs.instance.postMain(); }

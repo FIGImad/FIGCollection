@@ -10,7 +10,7 @@ public sealed class Segment
     public double Start, End, Peak, Drawdown; public int Bars, Trades;
     public void Update(double before, double equity, int closed) { if (Bars == 0) Start = Peak = before; End = equity; Peak = Math.Max(Peak, equity); if (Peak > 0) Drawdown = Math.Min(Drawdown, 100 * (equity / Peak - 1)); Bars++; Trades += closed; }
 }
-public sealed class Ledger(Options options)
+public sealed partial class Ledger(Options options)
 {
     public readonly Options Options = options;
     public double Equity = options.Capital, Peak = options.Capital, Realized, Unrealized, Fees, MaxDrawdown, MaxDrawdownPoints, Entry;
@@ -18,7 +18,9 @@ public sealed class Ledger(Options options)
     public readonly List<Month> Months = []; public readonly List<Trade> Trades = []; public readonly Segment[] Segments = [new(), new(), new()];
     private readonly long trainEnd = Format.Date(options.TrainEnd), validationEnd = Format.Date(options.ValidationEnd);
     public static int Signal(double? value) { if (value == null || !double.IsFinite(value.Value)) throw new InvalidDataException("Missing/invalid position signal (expected a finite number)"); return Math.Sign(value.Value); }
+#if !FIG_NATIVE
     private double entrySignal;
+#endif
     public void Process(Price bar, double? signal, bool final = false)
     {
         int side = Signal(signal);
@@ -30,6 +32,9 @@ public sealed class Ledger(Options options)
             Months.Add(new() { Id = month, Start = Equity });
         }
         var m = Months[^1]; double previousRealized = Realized, previousFees = Fees; int closed = 0;
+#if FIG_NATIVE
+        closed = AccountBar(bar, signal!.Value, final);
+#else
         void Close(string reason)
         {
             double exit = bar.Close - Side * o.Slippage, gross = (exit - Entry) * Side * Quantity * o.Multiplier, fees = 2.0 * Quantity * o.Commission;
@@ -49,6 +54,7 @@ public sealed class Ledger(Options options)
         }
         if (Open && final && o.ForceClose) Close("END_OF_DATA");
         Unrealized = Open ? (bar.Close - Entry) * Side * Quantity * o.Multiplier : 0; Equity = o.Capital + Realized + Unrealized - Fees; Peak = Math.Max(Peak, Equity);
+#endif
         double dd = 100 * (Equity / Peak - 1), points = 100 * (Equity - Peak) / o.Capital;
         MaxDrawdown = Math.Min(MaxDrawdown, dd); MaxDrawdownPoints = Math.Min(MaxDrawdownPoints, points);
         m.Drawdown = Math.Min(m.Drawdown, dd); m.DrawdownPoints = Math.Min(m.DrawdownPoints, points); m.Realized += Realized - previousRealized; m.Fees += Fees - previousFees;

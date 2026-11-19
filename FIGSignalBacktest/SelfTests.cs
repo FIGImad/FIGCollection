@@ -5,6 +5,12 @@ public static class SelfTests
     static void Check(bool condition, string message) { if (!condition) throw new InvalidOperationException("Self-test: " + message); }
     public static void Run()
     {
+        Check(Options.Parse(["--backtest-batch"]).FigDataVersion == 3, "v3 is the default chart format");
+        Check(Options.Parse(["--backtest-batch", "--figdata-version", "2"]).FigDataVersion == 2, "legacy chart format opt-in");
+        bool badFormat = false;
+        try { Options.Parse(["--backtest-batch", "--figdata-version", "4"]).Validate(false, requireData: false); }
+        catch (ArgumentException) { badFormat = true; }
+        Check(badFormat, "unsupported chart format rejected");
         Check(Options.Parse(["--backtest-batch", "--fixed-output-dir", "--output-dir", "reports", "--jobs", "3"]).FixedOutputDirectory, "fixed output flag before valued options");
         Check(Options.Parse(["--backtest-batch", "--output-dir", "reports", "--fixed-output-dir"]).FixedOutputDirectory, "fixed output flag last");
         Check(!Options.Parse(["--backtest-batch"]).FixedOutputDirectory, "fixed output defaults off");
@@ -39,12 +45,89 @@ public static class SelfTests
         var bars = Prices.Aggregate([P(61, 100), P(120, 102), P(601, 99)], 5); Check(bars.Count == 2 && bars[0].Time == 0 && bars[0].Id == -1 && bars[0].Volume == 200 && bars[0].Close == 102, "partial aggregation/gaps");
         bool rejected = false; try { Ledger.Signal(null); } catch (InvalidDataException) { rejected = true; }
         Check(rejected, "missing signal rejected");
+        StructuredStudyOutputs();
+        JsonBinaryMetadata();
         Configuration();
         CsvInput();
         Binary();
         DynamicBinary();
         Console.WriteLine("FIGSignalBacktest self-test passed");
     }
+
+    private static void StructuredStudyOutputs()
+    {
+        var score = System.Text.Json.JsonSerializer.SerializeToElement(new {
+            Overall = 10, TagScores = new[] { new { Tag = "LongSlopeTrend", Direction = "LONG", Score = 10 } }
+        });
+        var row = Collection.ToRow(new(1, 1, 100, 1, 2, 0, 1, 1), new Dictionary<string, object?> {
+            ["MT_SIDE"] = 10, ["MT_TrendScore"] = score,
+            ["Array"] = System.Text.Json.JsonSerializer.SerializeToElement(new[] { 1, 2 }),
+            ["Scalar"] = System.Text.Json.JsonSerializer.SerializeToElement(2.5),
+            ["Missing"] = System.Text.Json.JsonSerializer.SerializeToElement<object?>(null),
+            ["Flag"] = System.Text.Json.JsonSerializer.SerializeToElement(true)
+        });
+        Check(row.Numbers["MT_SIDE"] == 10 && row.Numbers["Scalar"] == 2.5
+            && row.Numbers["Missing"] == null && row.Numbers["Flag"] == 1, "structured output leaves numeric signals intact");
+        Check(row.JsonColumns.SetEquals(new[] { "MT_TrendScore", "Array" }), "JSON columns explicitly identified");
+        Check(row.Text["MT_TrendScore"] == score.GetRawText() && row.Text["Array"] == "[1,2]",
+            "structured analysis output preserved as JSON text");
+        var file = Path.GetTempFileName();
+        try
+        {
+            using (var writer = new FigDataWriter(file, 1, 300, "MT")) { writer.Write(row); writer.Finish(); }
+            Check(BitConverter.ToUInt32(File.ReadAllBytes(file), 8) == 3, "default writer exports v3");
+            Check(System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(file)).Contains("LongSlopeTrend"),
+                "structured tag breakdown survives binary export");
+        }
+        finally { File.Delete(file); }
+    }
+
+
+    private static void JsonBinaryMetadata()
+    {
+        var file = Path.GetTempFileName();
+        var payload = """{"Type":"TrendScore","SchemaVersion":1,"Overall":10,"TagScores":[{"Tag":"LongSlopeTrend","Score":10}]}""";
+        StudyRow Row(long time, bool include) => new(new(1, 1, time, 1, 2, 0, 1, 1), new() { ["MT_SIDE"] = 10 },
+            include ? new() { ["Score"] = payload, ["Text"] = "{}" } : new())
+            { JsonColumns = include ? new HashSet<string> { "Score" } : new HashSet<string>() };
+        try
+        {
+            foreach (bool late in new[] { false, true })
+            {
+                using (var writer = new FigDataWriter(file, 3, 300, "MT", 2))
+                {
+                    writer.Write(Row(100, !late)); writer.Write(Row(400, true)); writer.Write(Row(700, false)); writer.Finish();
+                }
+                var bytes = File.ReadAllBytes(file);
+                Check(BitConverter.ToUInt32(bytes, 8) == 2, "JSON uses FIGDATA v2");
+                int table = checked((int)BitConverter.ToUInt64(bytes, 32)), strings = checked((int)BitConverter.ToUInt64(bytes, 40));
+                int count = (int)BitConverter.ToUInt32(bytes, 24);
+                int Find(string name) => Enumerable.Range(0, count).Select(i => table + i * 128).Single(d =>
+                    System.Text.Encoding.UTF8.GetString(bytes, strings + (int)BitConverter.ToUInt64(bytes, d), (int)BitConverter.ToUInt32(bytes, d + 8)) == name);
+                int score = Find("Score"), text = Find("Text");
+                Check(BitConverter.ToUInt32(bytes, score + 12) == 5 && BitConverter.ToUInt32(bytes, score + 80) == 3,
+                    "DictionaryJson type and StructuredPanel display");
+                Check(BitConverter.ToUInt32(bytes, text + 12) == 4 && BitConverter.ToUInt32(bytes, text + 80) == 0,
+                    "JSON-looking ordinary text stays text");
+                int dict = (int)BitConverter.ToUInt64(bytes, score + 64), valid = (int)BitConverter.ToUInt64(bytes, score + 48);
+                Check(BitConverter.ToUInt32(bytes, dict) == 1 && bytes[valid] == (late ? 2 : 3),
+                    "JSON dictionary deduplication and missing validity");
+                Check(System.Text.Encoding.UTF8.GetString(bytes, dict + 8, (int)BitConverter.ToUInt32(bytes, dict + 4)) == payload,
+                    "JSON dictionary exact payload");
+            }
+            using (var writer = new FigDataWriter(file, 1, 300, "MT", 2)) { writer.Write(Row(100, false)); writer.Finish(); }
+            Check(BitConverter.ToUInt32(File.ReadAllBytes(file), 8) == 1, "non-JSON exports remain v1");
+            bool rejected = false;
+            try {
+                using var writer = new FigDataWriter(file, 2, 300, "MT", 2);
+                writer.Write(Row(100, true));
+                writer.Write(Row(400, true) with { JsonColumns = new HashSet<string>() });
+            } catch (InvalidDataException) { rejected = true; }
+            Check(rejected, "JSON-to-text type changes rejected");
+        }
+        finally { File.Delete(file); }
+    }
+
     private static void Configuration()
     {
         const string configured = "Data Source=localhost;Initial Catalog=FIGBacktestTest;Integrated Security=True";
@@ -118,7 +201,7 @@ public static class SelfTests
         try {
             var numbers=new SortedDictionary<string,double?>(StringComparer.Ordinal) { ["LADX2_SIDE"]=1.1,["LADX2_PriceMA"]=null,["MarketTrend_READY"]=1,["MarketTrend"]=1 };
             var text=new SortedDictionary<string,string>(StringComparer.Ordinal) { ["Reason"]="first" };
-            using(var writer=new FigDataWriter(file,2,300,"LADX2")) {
+            using(var writer=new FigDataWriter(file,2,300,"LADX2", 2)) {
                 writer.Write(new(new(-1,3,100,1,2,0,1,100),numbers,text));
                 numbers["LADX2_SIDE"]=1.2;numbers["LADX2_PriceMA"]=2;numbers["MarketTrend"]=-1;text["Reason"]="second";
                 writer.Write(new(new(-1,3,400,1,2,0,1,100),numbers,text));writer.Finish();
@@ -138,7 +221,7 @@ public static class SelfTests
         var file = Path.GetTempFileName();
         try
         {
-            using (var writer = new FigDataWriter(file, 3, 300, "L2"))
+            using (var writer = new FigDataWriter(file, 3, 300, "L2", 2))
             {
                 writer.Write(new(new(1, 1, 100, 1, 2, 0, 1, 1), new() { ["A"] = 1 }, new()));
                 writer.Write(new(new(2, 1, 400, 1, 2, 0, 1, 1), new() { ["A"] = 2, ["L2_SIDE"] = 0 }, new() { ["Reason"] = "ready" }));

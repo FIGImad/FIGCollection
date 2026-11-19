@@ -1,6 +1,23 @@
 #pragma once
+void copyLegendValue(HWND owner, const std::wstring& name, const std::wstring& value) {
+    const auto text = name + L"\t" + value;
+    const auto bytes = (text.size() + 1) * sizeof(wchar_t);
+    auto memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    auto target = memory ? GlobalLock(memory) : nullptr;
+    if (target) {
+        memcpy(target, text.c_str(), bytes);
+        GlobalUnlock(memory);
+        if (OpenClipboard(owner)) {
+            bool copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, memory);
+            CloseClipboard();
+            if (copied) return;
+        }
+    }
+    if (memory) GlobalFree(memory);
+    MessageBoxW(owner, L"Could not copy the legend value to the clipboard.", L"Copy legend value", MB_OK | MB_ICONERROR);
+}
 enum LegendColumn { EnableColumn, NameColumn, ValueColumn, DisplayColumn, ColorColumn, LineColumn, WidthColumn, TypeColumn, DecimalsColumn, DeleteColumn };
-const wchar_t* studyTypeNames[]{L"Line",L"Flat Lines",L"Dots"};
+const wchar_t* studyTypeNames[]{L"Line",L"Flat Lines",L"Dots",L"Channel"};
 HWND cellEditor = nullptr, studyPicker = nullptr, pickerList = nullptr;
 HWND legendPrices = nullptr, legendVolume = nullptr;
 COLORREF headerPriceColor = RGB(25,148,119);
@@ -43,10 +60,14 @@ std::vector<size_t> legendValueBars;
 size_t legendFormattedCells=0;
 const std::wstring& legendValue(size_t row){
     static const std::wstring empty;
-    if(row>=options.studies.size() || row>=legendValues.size() || legendDisplayBar>=data.time.size())return empty;
+    if(row>=options.studies.size() || row>=legendValues.size() || legendDisplayBar>=displayedData().time.size())return empty;
     if(legendValueBars[row]!=legendDisplayBar){
-        double value=data.studies[options.studies[row].index].values[legendDisplayBar];
-        if(value==Chart::NoValue || !std::isfinite(value))legendValues[row]=L"--";else{wchar_t text[512];swprintf_s(text,L"%.*f",options.studies[row].decimals,value);legendValues[row]=text;}
+        auto& series=displayedData().studies[options.studies[row].index];
+        if(series.structured){legendValues[row]=series.structured->at(legendDisplayBar)?L"JSON details":L"--";legendValueBars[row]=legendDisplayBar;return legendValues[row];}
+        auto format=[&](double value)->std::wstring {
+        if(value==Chart::NoValue || !std::isfinite(value))return L"--";else{wchar_t text[512];swprintf_s(text,L"%.*f",options.studies[row].decimals,value);return text;}};
+        legendValues[row]=format(series.values[legendDisplayBar]);
+        if(!series.channelLower.empty())legendValues[row]=L"Upper "+legendValues[row]+L"   Lower "+format(series.channelLower[legendDisplayBar]);
         legendValueBars[row]=legendDisplayBar;++legendFormattedCells;
     }return legendValues[row];
 }
@@ -71,38 +92,48 @@ void rebuildStudyRows(int selection = -1) {
     SendMessage(legendStudies, WM_SETREDRAW, TRUE, 0); InvalidateRect(legendStudies, nullptr, FALSE); syncingLegend = false;
     refreshStudyPicker();
 }
+void normalizeStudyType(StudyEntry& e,const Series& series){
+    if(!series.channelLower.empty()){
+        e.overlay=true;
+        if(e.type!=0)e.type=channelType;
+    }else if(e.type==channelType)e.type=0;
+}
 void restoreStudies(bool readDisk = true) {
+    reconcileDetailsTabs();
     if (!testing && readDisk) readSettings(settingsPath());
     options.studies.clear(); options.activeStudy = -1;
     for (size_t i = 0; i < data.studies.size(); ++i) {
+        if(data.studies[i].structured)continue;
         auto it = savedStudies.find(data.studies[i].name);
-        if (it != savedStudies.end()) { auto e = it->second; e.index = static_cast<int>(i); options.studies.push_back(e); }
+        if (it != savedStudies.end()) { auto e = it->second; e.index = static_cast<int>(i); normalizeStudyType(e,data.studies[i]); options.studies.push_back(e); }
     }
     std::stable_sort(options.studies.begin(),options.studies.end(),[](const auto& a,const auto& b){return a.order<b.order;});
     rebuildStudyRows();
     refreshStudyPicker();
 }
 void updateLegend() {
+    updateDetails();
     updateFinancial();
     if (!legendText || data.time.empty() || (!testing && !IsWindowVisible(legendWindow))) return;
+    const auto& display=displayedData();
     auto bar = selectedBar();bool changed=legendDisplayBar!=bar;legendDisplayBar=bar;
     std::wostringstream out; out << std::fixed << std::setprecision(2);
-    auto stamp = timestamp(data.time[bar]);
+    auto stamp = timestamp(display.time[bar]);
     if (stamp != lastLegendText) { SetWindowTextW(legendText, stamp.c_str()); lastLegendText = stamp; }
-    bool up = options.type == ChartType::Candle ? data.close[bar] >= data.open[bar] : (bar <= options.first || data.close[bar] >= data.close[bar - 1]);
+    bool up = options.type == ChartType::Candle ? display.close[bar] >= display.open[bar] : (bar <= options.first || display.close[bar] >= display.close[bar - 1]);
     auto color = options.type == ChartType::Line ? RGB(39,104,215) : up ? RGB(25,148,119) : RGB(214,83,96);
     if(options.signalStudy >= 0) {
-        double side = data.studies[options.signalStudy].values[bar];int rgb=0xffffff;
+        double side = display.studies[options.signalStudy].values[bar];int rgb=0xffffff;
         auto found=options.signalStyles.find(validSide(side)?sideKey(side):0);
         if(found!=options.signalStyles.end() && found->second.show) rgb=found->second.color;
         color=RGB((rgb>>16)&255,(rgb>>8)&255,rgb&255);
     }
     if (color != headerPriceColor) { headerPriceColor = color; InvalidateRect(legendPrices, nullptr, FALSE); }
-    out << L"Open " << data.open[bar] << L"    High " << data.high[bar]
-        << L"\r\nLow  " << data.low[bar] << L"    Close " << data.close[bar];
+    out << L"Open " << display.open[bar] << L"    High " << display.high[bar]
+        << L"\r\nLow  " << display.low[bar] << L"    Close " << display.close[bar];
     static std::wstring lastPrices, lastVolume;
     auto prices = out.str(); if (prices != lastPrices) { SetWindowTextW(legendPrices, prices.c_str()); lastPrices = prices; }
-    std::wostringstream vol; vol << std::fixed << std::setprecision(2); if (options.volume) vol << L"Volume " << data.volume[bar];
+    std::wostringstream vol; vol << std::fixed << std::setprecision(2); if (options.volume) vol << L"Volume " << display.volume[bar];
     auto volume = vol.str(); if (volume != lastVolume) { SetWindowTextW(legendVolume, volume.c_str()); lastVolume = volume; }
     if(changed)InvalidateRect(legendStudies,nullptr,FALSE);
 }
@@ -212,15 +243,18 @@ void showLegend() {
         ShowWindow(cellEditor, SW_HIDE); layoutLegend(); rebuildStudyRows();
     }
     preferences.legend = true; saveAppPreferences(); applyTheme();
-    ShowWindow(legendWindow, testing ? SW_HIDE : SW_SHOWNOACTIVATE); updateLegend();
+    if(!restoringWorkspace)ShowWindow(legendWindow, testing ? SW_HIDE : SW_SHOWNOACTIVATE); updateLegend();
     if (firstOpen) fitLegend(true);
 }
 void addStudy(int index, bool overlay) {
-    if (index < 0 || index >= static_cast<int>(data.studies.size())) return;
+    if (index < 0 || index >= static_cast<int>(data.studies.size()) || data.studies[index].structured) return;
     auto it = std::find_if(options.studies.begin(), options.studies.end(), [&](const auto& e) { return e.index == index; });
     if (it != options.studies.end()) { showLegend(); return; }
+    bool paired=!data.studies[index].channelLower.empty();
+    if(paired)overlay=true;
     const int colors[]{0x2768d7, 0xb05ba5, 0xe19a32, 0x138f7b};
-    options.studies.push_back({index, overlay, colors[options.studies.size() % 4], 0, 1});
+    options.studies.push_back({index, overlay, colors[options.studies.size() % 4], 0, 1, paired?channelType:0});
+    if(data.studies[index].structured)options.activeStudy=static_cast<int>(options.studies.size()-1);
     showLegend(); rebuildStudyRows(static_cast<int>(options.studies.size() - 1)); redraw(); fitLegend(true); saveStudies();
 }
 void studyChanged(int i) { rebuildStudyRows(i); crossVisible = false; redraw(); saveStudies(); }
@@ -238,19 +272,23 @@ void highlightChartStudy(int row) {
 }
 int chartStudyAt(POINT point) {
     if(chartPanels.empty() || data.time.empty())return -1;
-    int chosen=-1;double best=64;size_t end=std::min(data.time.size(),options.first+options.count);
-    for(size_t row=0;row<options.studies.size();++row){auto& entry=options.studies[row];if(!entry.enabled || (!entry.overlay && static_cast<int>(row)!=options.activeStudy))continue;
+    const auto& display=displayedData();
+    int chosen=-1;double best=64;size_t end=displayedEnd();
+    for(size_t row=0;row<options.studies.size();++row){auto& entry=options.studies[row];if(!entry.enabled || data.studies[entry.index].structured || (!entry.overlay && static_cast<int>(row)!=options.activeStudy))continue;
         auto panel=entry.overlay?chartPanels.front():chartPanels.back();auto bounds=panelRect(panel);if(!PtInRect(&bounds,point))continue;
-        const auto& values=data.studies[entry.index].values;bool previous=false;double px=0,py=0;
+        const auto& series=display.studies[entry.index];
+        for(const auto* line:{&series.values,&series.channelLower}){
+        if(line->empty())continue;
+        const auto& values=*line;bool previous=false;double px=0,py=0;
         auto distance=[&](double ax,double ay,double bx,double by){double dx=bx-ax,dy=by-ay,den=dx*dx+dy*dy;double t=den?std::clamp(((point.x-ax)*dx+(point.y-ay)*dy)/den,0.0,1.0):0;double x=point.x-ax-t*dx,y=point.y-ay-t*dy;double d=x*x+y*y;if(d<best){best=d;chosen=static_cast<int>(row);}};
         for(size_t start=options.first,index=0;start<end;start+=renderedStride,++index){double value=values[std::min(start+renderedStride,end)-1];
             if(!std::isfinite(value)||std::abs(value)>=1e300){previous=false;continue;}
             double x=chartLeft+panel->getAbsOffsetX()+panel->getXCoor(static_cast<double>(index)),y=chartTop+panel->getAbsOffsetY()+panel->getYCoor(value);
-            if(entry.type==0 && previous)distance(px,py,x,y);
+            if((entry.type==0 || entry.type==channelType) && previous)distance(px,py,x,y);
             else if(entry.type==1)distance(chartLeft+panel->getAbsOffsetX()+panel->getXCoor(index-0.4),y,chartLeft+panel->getAbsOffsetX()+panel->getXCoor(index+0.4),y);
             else distance(x,y,x,y);
             px=x;py=y;previous=true;
-        }
+        }}
     }return chosen;
 }
 void removeStudy(int i) {
@@ -264,10 +302,17 @@ void beginCellEdit(int row, int column) {
     closeCellEditor(); editingRow = row; editingColumn = column;
     SendMessage(cellEditor, CB_RESETCONTENT, 0, 0);
     if (column == LineColumn) for (auto text : lineNames) SendMessageW(cellEditor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
-    else if(column==TypeColumn) for(auto text:studyTypeNames)SendMessageW(cellEditor,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(text));
+    else if(column==TypeColumn){
+        bool paired=!data.studies[options.studies[row].index].channelLower.empty();
+        for(int type=0;type<=channelType;++type){
+            if(paired ? (type!=0 && type!=channelType) : type==channelType)continue;
+            auto item=SendMessageW(cellEditor,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(studyTypeNames[type]));
+            SendMessage(cellEditor,CB_SETITEMDATA,item,type);
+        }
+    }
     else if(column==DecimalsColumn) for(int i=0;i<=10;++i){auto text=std::to_wstring(i);SendMessageW(cellEditor,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(text.c_str()));}
     else for (int i = 1; i <= 6; ++i) { auto text = std::to_wstring(i) + L" pt"; SendMessageW(cellEditor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str())); }
-    SendMessage(cellEditor, CB_SETCURSEL, column == LineColumn ? options.studies[row].pattern : column==TypeColumn?options.studies[row].type:column==DecimalsColumn?options.studies[row].decimals:options.studies[row].width - 1, 0);
+    SendMessage(cellEditor, CB_SETCURSEL, column == LineColumn ? options.studies[row].pattern : column==TypeColumn?(options.studies[row].type==channelType?1:options.studies[row].type):column==DecimalsColumn?options.studies[row].decimals:options.studies[row].width - 1, 0);
     RECT r; ListView_GetSubItemRect(legendStudies, row, column, LVIR_BOUNDS, &r);
     MapWindowPoints(legendStudies, legendWindow, reinterpret_cast<POINT*>(&r), 2);
     SetWindowPos(cellEditor, HWND_TOP, r.left, r.top, r.right - r.left, 180, SWP_SHOWWINDOW);
@@ -281,7 +326,8 @@ void activateLegendCell(int row, int column) {
         InvalidateRect(legendStudies,nullptr,FALSE);redraw();saveStudies();return;}
     if (column == DeleteColumn) { removeStudy(row); return; }
     if (column == DisplayColumn) {
-        options.studies[row].overlay = !options.studies[row].overlay; options.activeStudy = row; studyChanged(row); return;
+        if(!data.studies[options.studies[row].index].channelLower.empty())return;
+        options.studies[row].overlay = data.studies[options.studies[row].index].structured ? false : !options.studies[row].overlay; options.activeStudy = row; studyChanged(row); return;
     }
     if (column == ColorColumn) {
         auto color = options.studies[row].color; static COLORREF custom[16]{};
@@ -317,7 +363,7 @@ bool handleLegend(UINT msg, WPARAM wp, LPARAM lp) {
             if (HIWORD(wp) == CBN_SELENDOK && editingRow >= 0) {
                 int row = editingRow, column = editingColumn, selected = static_cast<int>(SendMessage(cellEditor, CB_GETCURSEL, 0, 0));
                 if (selected >= 0 && row < static_cast<int>(options.studies.size())) {
-                    if (column == LineColumn) options.studies[row].pattern = selected; else if(column==TypeColumn) options.studies[row].type=selected; else if(column==DecimalsColumn)options.studies[row].decimals=selected;else options.studies[row].width = selected + 1;
+                    if (column == LineColumn) options.studies[row].pattern = selected; else if(column==TypeColumn) options.studies[row].type=static_cast<int>(SendMessage(cellEditor,CB_GETITEMDATA,selected,0)); else if(column==DecimalsColumn)options.studies[row].decimals=selected;else options.studies[row].width = selected + 1;
                     studyChanged(row);
                 }
             } else if (HIWORD(wp) == CBN_SELENDCANCEL || HIWORD(wp) == CBN_KILLFOCUS) closeCellEditor();
@@ -331,6 +377,17 @@ bool handleLegend(UINT msg, WPARAM wp, LPARAM lp) {
             if((info->item.mask&LVIF_TEXT) && info->item.iSubItem==ValueColumn){const auto& text=legendValue(static_cast<size_t>(info->item.iItem));
                 if(info->item.pszText && info->item.cchTextMax>0)wcsncpy_s(info->item.pszText,info->item.cchTextMax,text.c_str(),_TRUNCATE);
             }return true;}
+        if (nm->code == NM_DBLCLK) {
+            auto click = reinterpret_cast<NMITEMACTIVATE*>(lp);
+            if (click->iSubItem == NameColumn && click->iItem >= 0 && size_t(click->iItem) < options.studies.size()) {
+                const auto& study = data.studies[options.studies[click->iItem].index];
+                auto value = legendValue(click->iItem);
+                if (study.structured && legendDisplayBar < data.time.size())
+                    if (auto json = study.structured->at(legendDisplayBar)) value = wide(json->raw);
+                copyLegendValue(legendWindow, wide(study.name), value);
+                return true;
+            }
+        }
         if (nm->code == NM_CLICK) { auto click = reinterpret_cast<NMITEMACTIVATE*>(lp); activateLegendCell(click->iItem, click->iSubItem); return true; }
         if (nm->code == LVN_ITEMCHANGED) {
             auto change = reinterpret_cast<NMLISTVIEW*>(lp);
@@ -357,6 +414,7 @@ void refreshStudyPicker() {
     SendMessage(pickerList, LB_RESETCONTENT, 0, 0);
     auto dc = GetDC(pickerList); auto previousFont = SelectObject(dc, font); LONG extent = 0;
     for (size_t i = 0; i < data.studies.size(); ++i) {
+        if(data.studies[i].structured)continue;
         bool added = std::any_of(options.studies.begin(), options.studies.end(), [&](const auto& e) { return e.index == static_cast<int>(i); });
         if (added) continue;
         auto name = wide(data.studies[i].name);
@@ -395,8 +453,9 @@ LRESULT CALLBACK studyPickerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if(id==PickerClear){SetDlgItemTextW(hwnd,PickerSearch,L"");SetFocus(GetDlgItem(hwnd,PickerSearch));return 0;}
             if (id == PickerClose || id == IDCANCEL) { SendMessage(hwnd, WM_CLOSE, 0, 0); return 0; }
             if (id == PickerList && HIWORD(wp) == LBN_SELCHANGE) {
-                bool selected = SendMessage(pickerList, LB_GETCURSEL, 0, 0) != LB_ERR;
-                EnableWindow(GetDlgItem(hwnd, PickerOverlay), selected); EnableWindow(GetDlgItem(hwnd, PickerText), selected); return 0;
+                auto row=SendMessage(pickerList, LB_GETCURSEL, 0, 0);
+                bool selected=row!=LB_ERR;
+                EnableWindow(GetDlgItem(hwnd, PickerOverlay), selected); EnableWindow(GetDlgItem(hwnd, PickerText), selected && data.studies[SendMessage(pickerList,LB_GETITEMDATA,row,0)].channelLower.empty()); return 0;
             }
             if (id == PickerOverlay || id == PickerText || (id == PickerList && HIWORD(wp) == LBN_DBLCLK)) {
                 auto row = SendMessage(pickerList, LB_GETCURSEL, 0, 0);
@@ -463,14 +522,15 @@ LRESULT drawLegend(NMLVCUSTOMDRAW* draw) {
     int saved = SaveDC(dc); IntersectClipRect(dc, r.left, r.top, r.right, r.bottom); FillRect(dc, &r, appBackground());
     SetBkMode(dc, TRANSPARENT); SetTextColor(dc, draw->clrText); SelectObject(dc, reinterpret_cast<HFONT>(SendMessage(legendStudies,WM_GETFONT,0,0)));
     if (column == DisplayColumn || column == EnableColumn) {
-        bool checked=column==EnableColumn?e.enabled:!e.overlay;
+        bool disabled=column==DisplayColumn && !data.studies[e.index].channelLower.empty();
+        bool checked=column==EnableColumn?e.enabled:!disabled && !e.overlay;
         RECT box{(r.left + r.right) / 2 - 7, (r.top + r.bottom) / 2 - 7, (r.left + r.right) / 2 + 7, (r.top + r.bottom) / 2 + 7};
         if (preferences.dark) {
-            auto brush = CreateSolidBrush(RGB(105,120,138)); FrameRect(dc, &box, brush); DeleteObject(brush);
+            auto brush = CreateSolidBrush(disabled?RGB(64,67,72):RGB(105,120,138)); FrameRect(dc, &box, brush); DeleteObject(brush);
             if (checked) { auto pen = CreatePen(PS_SOLID, 2, draw->clrText); auto old = SelectObject(dc, pen);
                 MoveToEx(dc, box.left + 3, box.top + 7, nullptr); LineTo(dc, box.left + 6, box.top + 10); LineTo(dc, box.right - 2, box.top + 3);
                 SelectObject(dc, old); DeleteObject(pen); }
-        } else DrawFrameControl(dc, &box, DFC_BUTTON, DFCS_BUTTONCHECK | (checked ? DFCS_CHECKED : 0));
+        } else DrawFrameControl(dc, &box, DFC_BUTTON, DFCS_BUTTONCHECK | (disabled?DFCS_INACTIVE:0) | (checked ? DFCS_CHECKED : 0));
 
     } else if (column == ColorColumn) {
         int side = std::max(4L, std::min(16L, r.bottom - r.top - 6)); int x = (r.left + r.right - side) / 2, y = (r.top + r.bottom - side) / 2; RECT swatch{x, y, x + side, y + side}; auto brush = CreateSolidBrush(draw->clrText); FillRect(dc, &swatch, brush); DeleteObject(brush); FrameRect(dc, &swatch, reinterpret_cast<HBRUSH>(GetStockObject(GRAY_BRUSH)));
@@ -493,6 +553,10 @@ LRESULT drawLegend(NMLVCUSTOMDRAW* draw) {
     }
     RestoreDC(dc, saved); legendGridBorder(dc, r); return CDRF_SKIPDEFAULT;
 }
+
+
+
+
 
 
 

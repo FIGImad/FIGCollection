@@ -5,7 +5,8 @@ namespace FIGSignalBacktest;
 
 public static class PriceCsv
 {
-    public static List<Price> Read(string path, int maxBars)
+    public static List<Price> Read(string path, int maxBars) => Stream(path, maxBars).ToList();
+    internal static IEnumerable<Price> Stream(string path, int maxBars)
     {
         using var csv = new TextFieldParser(path) { TextFieldType = FieldType.Delimited, HasFieldsEnclosedInQuotes = true };
         csv.SetDelimiters(",");
@@ -15,10 +16,10 @@ public static class PriceCsv
             if (!columns.TryAdd(header[i].Trim(), i)) throw new InvalidDataException("Duplicate price CSV column: " + header[i]);
         foreach (var name in new[] { "RawTime", "Open", "High", "Low", "Close", "Volume" })
             if (!columns.ContainsKey(name)) throw new InvalidDataException("Missing price CSV column: " + name);
-        var result = new List<Price>();
-        while (!csv.EndOfData && (maxBars == 0 || result.Count < maxBars))
+        int count = 0; Price previous = default;
+        while (!csv.EndOfData && (maxBars == 0 || count < maxBars))
         {
-            var line = csv.LineNumber;
+            var line = csv.LineNumber; Price price;
             try
             {
                 var fields = csv.ReadFields()!;
@@ -26,19 +27,20 @@ public static class PriceCsv
                 string Text(string name) => fields[columns[name]];
                 double Number(string name) => double.Parse(Text(name), NumberStyles.Float, CultureInfo.InvariantCulture);
                 int Optional(string name, int fallback) => columns.ContainsKey(name) ? int.Parse(Text(name), CultureInfo.InvariantCulture) : fallback;
-                var price = new Price(Optional("Id", -1), Optional("DataSetId", 0), long.Parse(Text("RawTime"), CultureInfo.InvariantCulture),
+                price = new Price(Optional("Id", -1), Optional("DataSetId", 0), long.Parse(Text("RawTime"), CultureInfo.InvariantCulture),
                     Number("Open"), Number("High"), Number("Low"), Number("Close"), long.Parse(Text("Volume"), CultureInfo.InvariantCulture));
                 price.Validate();
-                if (result.Count > 0 && (price.Time <= result[^1].Time || price.DataSetId != result[^1].DataSetId))
+                if (count > 0 && (price.Time <= previous.Time || price.DataSetId != previous.DataSetId))
                     throw new InvalidDataException("Rows must have increasing RawTime and belong to one dataset.");
-                result.Add(price);
+                previous = price; count++;
             }
             catch (Exception ex) when (ex is FormatException or OverflowException or InvalidDataException or MalformedLineException)
             {
                 throw new InvalidDataException($"Price CSV line {line}: {ex.Message}", ex);
             }
+            yield return price;
         }
-        if (result.Count == 0) throw new InvalidDataException("Price CSV has no data rows.");
-        return result;
+        if (count == 0) throw new InvalidDataException("Price CSV has no data rows.");
+
     }
 }

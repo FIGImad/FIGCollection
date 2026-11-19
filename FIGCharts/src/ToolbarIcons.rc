@@ -18,3 +18,8 @@
 2016 RCDATA "../assets/toolbar/copy.png"
 
 2017 RCDATA "../assets/toolbar/database.png"
+
+2018 RCDATA "../assets/toolbar/study-details.png"
+2019 RCDATA "../assets/toolbar/thick-bar.png"
+2020 RCDATA "../assets/toolbar/thin-bar.png"
+2021 RCDATA "../assets/toolbar/add.png"
