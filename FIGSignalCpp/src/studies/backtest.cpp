@@ -161,10 +161,27 @@ class Ledger
         };
         if (open && side != position_side)
             close_position(side == 0 ? "SIGNAL" : "REVERSAL");
-        if (!open && side != 0)
+        if (side != blocked_side) blocked_side = 0;
+        if (!open && side != 0 && side != blocked_side)
         {
             position_quantity = o.quantity;
-            if (o.quantity == 0)
+            if (o.quantity == 0 && o.sizing_mode == "capped-entry-notional")
+            {
+                const auto fill = bar.close + side * o.slippage_points;
+                const auto unit_notional = std::max(bar.close, fill) * o.multiplier;
+                if (!std::isfinite(bar.close) || bar.close <= 0 || !std::isfinite(fill) || fill <= 0 ||
+                    !std::isfinite(unit_notional) || unit_notional <= 0)
+                    throw std::runtime_error("Capped sizing requires positive finite close and fill notional");
+                const auto budget = o.capital * o.quantity_pct;
+                const auto sized = std::floor(budget / unit_notional);
+                if (!std::isfinite(sized) || sized < 0 || sized > std::numeric_limits<int>::max())
+                    throw std::runtime_error("Capped quantity is outside the supported contract range");
+                position_quantity = static_cast<int>(sized);
+                // Guard the cap against floating-point division rounding up at a boundary.
+                while (position_quantity > 0 && position_quantity * unit_notional > budget) --position_quantity;
+                if (position_quantity == 0) blocked_side = side; // Skip this signal until it changes.
+            }
+            else if (o.quantity == 0)
             {
                 const auto hlc = (bar.high + bar.low + bar.close) / 3;
                 if (!std::isfinite(hlc) || hlc <= 0)
@@ -175,12 +192,15 @@ class Ledger
                     throw std::runtime_error("EFS calculated quantity is outside the supported contract range");
                 position_quantity = static_cast<int>(sized);
             }
+            if (position_quantity > 0)
+            {
             position_side = side;
             entry_signal = *signal;
             entry = bar.close + position_side * o.slippage_points;
             entry_time = bar.raw_time;
             fees += position_quantity * o.commission;
             open = true;
+            }
         }
         if (open && final && o.force_close)
             close_position("END_OF_DATA");
@@ -210,7 +230,7 @@ class Ledger
     Decimal entry{};
     Decimal entry_signal{};
     std::int64_t entry_time{};
-    int position_side{};
+    int position_side{}, blocked_side{};
     int position_quantity{};
     std::optional<std::int64_t> last_time;
     std::int64_t train_end{}, validation_end{};
@@ -301,6 +321,10 @@ void validate(const BacktestOptions& o)
         throw std::invalid_argument("Invalid backtest financial settings");
     if (!std::isfinite(o.quantity_pct) || o.quantity_pct <= 0 || o.quantity_pct > 1)
         throw std::invalid_argument("Quantity percentage must be greater than 0 and at most 1");
+    if (o.sizing_mode != "efs-aum-hlc3" && o.sizing_mode != "capped-entry-notional")
+        throw std::invalid_argument("Sizing mode must be efs-aum-hlc3 or capped-entry-notional");
+    if (o.sizing_mode == "capped-entry-notional" && o.quantity != 0)
+        throw std::invalid_argument("Capped entry sizing requires quantity=0");
     const auto start = date_time(o.start_date), train = date_time(o.train_end),
                validation = date_time(o.validation_end);
     if (start >= train || train >= validation || (!o.end_date.empty() && date_time(o.end_date) <= start))
@@ -419,6 +443,10 @@ void run_backtest_batch(const MainRepository& repository, const BacktestOptions&
     if (source_count == 0)
         throw std::runtime_error("No PriceData rows for dataset " + std::to_string(o.dataset) +
                                  " in the configured database");
+    if (o.sizing_mode != "efs-aum-hlc3" && o.sizing_mode != "capped-entry-notional")
+        throw std::invalid_argument("Sizing mode must be efs-aum-hlc3 or capped-entry-notional");
+    if (o.sizing_mode == "capped-entry-notional" && o.quantity != 0)
+        throw std::invalid_argument("Capped entry sizing requires quantity=0");
     const auto start = date_time(o.start_date);
     auto first = std::lower_bound(
         bars.begin(), bars.end(), start, [](const PriceBar& b, std::int64_t t) { return b.raw_time < t; });
@@ -443,7 +471,7 @@ void run_backtest_batch(const MainRepository& repository, const BacktestOptions&
             << "Collection=" << o.collection << "\nCollectionDLL=" << plugin.path().string() << "\nSignal=" << o.signal
             << "\nDataset=" << first->data_set_id << "\nIntervalMinutes=" << o.interval_minutes
             << "\nFigDataVersion=" << o.chart_version << "\nInitialCapital=" << o.capital << "\nContracts=" << o.quantity << "\nMultiplier=" << o.multiplier
-            << "\nSizingMode=" << (o.quantity == 0 ? "efs-aum-hlc3" : "fixed") << "\nQuantityPct=" << o.quantity_pct
+            << "\nSizingMode=" << (o.quantity == 0 ? o.sizing_mode : "fixed") << "\nQuantityPct=" << o.quantity_pct
             << "\nReinvestAUM=0"
             << "\nCommissionPerContractPerSide=" << o.commission << "\nSlippagePointsPerSide=" << o.slippage_points
             << "\nForceClose=" << o.force_close << "\nStartUTC=" << o.start_date << "\nEndExclusiveUTC=" << o.end_date
@@ -768,6 +796,35 @@ void backtest_self_test()
     fractional.process(PriceBar{.raw_time = feb, .close = 30950}, 1, true);
     check(fractional.trades[0].quantity == 1 && !fractional.open);
     check_near(fractional.equity, 1201996.8L);
+    // Capped sizing: floor at both close and fill, not HLC3; fixed initial AUM.
+    BacktestOptions cap;
+    cap.capital=1000;cap.multiplier=1;cap.quantity=0;cap.commission=0;cap.sizing_mode="capped-entry-notional";
+    validate(cap);
+    Ledger capped(cap);
+    capped.process(PriceBar{.raw_time=jan,.high=400,.low=100,.close=400},1);
+    check(capped.position_quantity==2); // HLC3=300 would allow3; close notional would exceed1000.
+    capped.process(PriceBar{.raw_time=jan+300,.close=1000},0);
+    capped.process(PriceBar{.raw_time=jan+600,.high=400,.low=400,.close=400},1);
+    check(capped.position_quantity==2); // No reinvestment despite realized profits.
+    cap.slippage_points=1;
+    Ledger fill_cap(cap);fill_cap.process(PriceBar{.raw_time=jan,.high=250,.low=250,.close=250},1);
+    check(fill_cap.position_quantity==3 && fill_cap.entry==251);
+    Ledger short_cap(cap);short_cap.process(PriceBar{.raw_time=jan,.high=250.1L,.low=250.1L,.close=250.1L},-1);
+    check(short_cap.position_quantity==3); // Lower short fill must not permit an extra contract above close cap.
+    cap.slippage_points=0;
+    Ledger exact(cap);exact.process(PriceBar{.raw_time=jan,.high=250,.low=250,.close=250},1);check(exact.position_quantity==4);
+    cap.quantity_pct=.5L;cap.commission=2;
+    Ledger skip(cap);skip.process(PriceBar{.raw_time=jan,.high=600,.low=600,.close=600},1);
+    check(!skip.open && skip.fees==0 && skip.equity==cap.capital && skip.months.size()==1);
+    skip.process(PriceBar{.raw_time=jan+300,.high=200,.low=200,.close=200},1);check(!skip.open); // No delayed entry into skipped signal.
+    skip.process(PriceBar{.raw_time=jan+600,.close=200},0);
+    skip.process(PriceBar{.raw_time=jan+900,.high=200,.low=200,.close=200},1);check(skip.open && skip.position_quantity==2);
+    skip.process(PriceBar{.raw_time=jan+1200,.high=600,.low=600,.close=600},-1);
+    check(!skip.open && skip.trades.size()==1 && skip.fees==8); // Close old trade, skip unaffordable reversal.
+    for (const auto invalid_mode : {"invalid", "capped-entry-notional"}) {
+        auto bad=cap;bad.sizing_mode=invalid_mode;bad.quantity=1;bool failed=false;
+        try { validate(bad); } catch(const std::invalid_argument&) { failed=true; } check(failed);
+    }
     bool rejected = false;
     try
     {

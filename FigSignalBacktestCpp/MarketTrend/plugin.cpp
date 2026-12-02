@@ -145,6 +145,24 @@ extern "C" __declspec(dllexport) const fig::CollectionPluginApi* __cdecl FIGGetC
         .self_test =
             []()
         {
+            {
+                const std::string json = R"({"Tag":"Norm","Direction":"LONG","Interval":null,"SlopeTrend":{"EnableEntry":true,"EnableExit":true,"SlopeNormalization":"ATR","SlopeATRLength":3,"SlopeTrendMALabels":[{"N":2,"Label":"A"},{"N":4,"Label":"B"}],"SlopeLookback":1,"FlatThreshold":0.1,"ScoreThreshold":0.1,"SlopeSmoothing":1,"AlignementSmoothing":1,"ConfirmationBars_Entry":1,"ConfirmationBars_Exit":1}})";
+                mt::Collection original(json,300), scaled(json,300), flat(json,300);
+                bool entered=false;
+                for(int i=0;i<100;++i){
+                    double c=100+(i%20<10?i%10:20-i%20);
+                    fig::PriceBar b{.raw_time=1800000000LL+i*300,.open=c,.high=c+1,.low=c-1,.close=c};
+                    auto expected=original.process(b);
+                    auto scaledBar=b;scaledBar.open*=10;scaledBar.high*=10;scaledBar.low*=10;scaledBar.close*=10;
+                    if(expected.studies.at("MT_SIDE")!=scaled.process(scaledBar).studies.at("MT_SIDE"))throw std::runtime_error("ATR scale invariance");
+                    entered=entered || expected.studies.at("MT_SIDE").value_or(0)!=0;
+                    b.high+=20;original.process(b);b.high-=20;
+                    if(original.process(b).studies!=expected.studies)throw std::runtime_error("ATR correction");
+                    b.open=b.high=b.low=b.close=100;
+                    if(flat.process(b).studies.at("MT_SIDE").value_or(0)!=0)throw std::runtime_error("Zero ATR entry");
+                }
+                if(!entered)throw std::runtime_error("ATR test never entered");
+            }
             for (int sign : {1, -1}) {
                 std::string json = R"({"Tag":"Test","Direction":")" + std::string(sign > 0 ? "LONG" : "SHORT") +
                     R"(","Interval":null,"UseEntryEMA":true,"EntryEMALength":3,"EntryEMASlopeLookback":2,"PriceTrend":{"EnableEntry":true,"EnableExit":true,"PriceMAEntry":2,"PriceMAExit":2,"SlopeLookbackBars_Entry":1,"SlopeLookbackBars_Exit":1}})";

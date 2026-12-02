@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+ <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><AssemblyName>FIG.StudyCollections.MarketTrend2</AssemblyName></PropertyGroup>
+ <ItemGroup><Compile Remove="tests\**\*.cs"/><ProjectReference Include="..\FIG.Studies.Core\FIG.Studies.Core.csproj"/><ProjectReference Include="..\FIG.Studies.Common\FIG.Studies.Common.csproj"/><ProjectReference Include="..\FIGCommon\FIGCommon.csproj"/><None Update="plugin.json" CopyToOutputDirectory="PreserveNewest"/></ItemGroup>
+</Project>

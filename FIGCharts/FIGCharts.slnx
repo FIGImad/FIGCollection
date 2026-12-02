@@ -1,4 +1,5 @@
 <Solution>
   <Configurations><Platform Name="x64" /></Configurations>
   <Project Path="FIGCharts.vcxproj" />
+  <Project Path="PriceImporter/PriceImporter.csproj" />
 </Solution>

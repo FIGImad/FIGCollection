@@ -108,6 +108,7 @@ int native_command(int argc,wchar_t** argv) {
     o.start_date=args.str(L"--start",o.start_date); o.end_date=args.str(L"--end"); o.train_end=args.str(L"--train-end",o.train_end);
     o.validation_end=args.str(L"--validation-end",o.validation_end); o.jobs=args.number(L"--jobs",o.jobs);
     o.capital=args.number(L"--capital",o.capital); o.quantity=args.number(L"--quantity",o.quantity);
+    o.sizing_mode=args.str(L"--sizing-mode",o.sizing_mode);
     o.quantity_pct=args.number(L"--quantity-pct",o.quantity_pct); o.multiplier=args.number(L"--multiplier",o.multiplier);
     o.commission=args.number(L"--commission",o.commission); o.slippage_points=args.number(L"--slippage-points",o.slippage_points);
     auto force=args.number(L"--force-close",0); if(force!=0 && force!=1) throw std::invalid_argument("Invalid force-close flag");

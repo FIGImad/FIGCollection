@@ -33,6 +33,7 @@ public sealed record SearchConfiguration
     public decimal InitialCapital { get; init; } = 9_255_000;
     public int Quantity { get; init; } = 15;
     public decimal QuantityPct { get; init; } = 1m;
+    public string SizingMode { get; init; } = "efs-aum-hlc3";
     public decimal Multiplier { get; init; } = 20;
     public decimal CommissionPerContractPerSide { get; init; } = 1.60m;
     public decimal SlippagePointsPerSide { get; init; }
@@ -83,7 +84,7 @@ public sealed record SearchConfiguration
             ["PriceParams"] = [nameof(PricesCsv), nameof(DataSetId), nameof(ConnectionStrings), nameof(IntervalMinutes), nameof(MaxSourceBars), nameof(PriceCacheDirectory), nameof(PriceCacheMode)],
             ["Output"] = [nameof(OutputRoot), nameof(FixedOutputDirectory)],
             ["SearchParams"] = [nameof(BaseParameters), nameof(Samples), nameof(Seed), nameof(Ranges)],
-            ["TradeParams"] = [nameof(InitialCapital), nameof(Quantity), nameof(QuantityPct), nameof(Multiplier), nameof(CommissionPerContractPerSide), nameof(SlippagePointsPerSide), nameof(ForceCloseAtEnd)],
+            ["TradeParams"] = [nameof(InitialCapital), nameof(Quantity), nameof(QuantityPct), nameof(SizingMode), nameof(Multiplier), nameof(CommissionPerContractPerSide), nameof(SlippagePointsPerSide), nameof(ForceCloseAtEnd)],
             ["DateParams"] = [nameof(StartDate), nameof(EndDateExclusive), nameof(TrainEndExclusive), nameof(ValidationEndExclusive)]
         };
         using var buffer = new MemoryStream();
@@ -127,6 +128,10 @@ public sealed record SearchConfiguration
         if (IntervalMinutes is < 1 or > 35791394 || Jobs is < 1 or > 64 ||
             MaxSourceBars < 0 || Samples is < 0 or > 100000 || Quantity < 0)
             throw new ArgumentException("Invalid dataset, interval, jobs, source limit, samples, or quantity.");
+        if (SizingMode is not ("efs-aum-hlc3" or "capped-entry-notional"))
+            throw new ArgumentException("SizingMode must be efs-aum-hlc3 or capped-entry-notional.");
+        if (SizingMode == "capped-entry-notional" && Quantity != 0)
+            throw new ArgumentException("Capped sizing requires Quantity=0.");
         if (QuantityPct <= 0 || QuantityPct > 1)
             throw new ArgumentException("QuantityPct must be greater than 0 and at most 1.");
         if (InitialCapital <= 0 || Multiplier <= 0 || CommissionPerContractPerSide < 0 || SlippagePointsPerSide < 0)

@@ -1,0 +1,17 @@
+  Determining projects to restore...
+  Restored C:\Users\Imad\source\FIGCollection\FIGCommon\FIGCommon.csproj (in 307 ms).
+  Restored C:\Users\Imad\source\FIGCollection\FIG.Studies.Core\FIG.Studies.Core.csproj (in 308 ms).
+  Restored C:\Users\Imad\source\FIGCollection\FIG.Studies.Common\FIG.Studies.Common.csproj (in 308 ms).
+  Restored C:\Users\Imad\source\FIGCollection\FIG.StudyCollections.MarketTrend2\FIG.StudyCollections.MarketTrend2.csproj (in 347 ms).
+  Restored C:\Users\Imad\source\FIGCollection\FIG.StudyCollections.MarketTrend2\tests\MarketTrend2.Tests.csproj (in 347 ms).
+  FIGCommon -> C:\Users\Imad\source\FIGCollection\FIGCommon\bin\Release\net10.0\FIGCommon.dll
+  FIG.Studies.Core -> C:\Users\Imad\source\FIGCollection\FIG.Studies.Core\bin\Release\net10.0\FIG.Studies.Core.dll
+  FIG.Studies.Common -> C:\Users\Imad\source\FIGCollection\FIG.Studies.Common\bin\Release\net10.0\FIG.Studies.Common.dll
+  FIG.StudyCollections.MarketTrend2 -> C:\Users\Imad\source\FIGCollection\FIG.StudyCollections.MarketTrend2\bin\Release\net10.0\FIG.StudyCollections.MarketTrend2.dll
+  MarketTrend2.Tests -> C:\Users\Imad\source\FIGCollection\FIG.StudyCollections.MarketTrend2\tests\bin\Release\net10.0\MarketTrend2.Tests.dll
+
+Build succeeded.
+    0 Warning(s)
+    0 Error(s)
+
+Time Elapsed 00:00:27.47

@@ -2,7 +2,7 @@
 struct SignalReportRow {
     size_t entry=0, exit=0; double side=0, quantity=0, gross=0, fees=0, net=0, percent=0; bool open=false;
     double entryPrice=0,exitPrice=0,entryTime=0,exitTime=0;
-    enum class Kind { Signal, Summary, Spacer };
+    enum class Kind { Signal, Summary, BasicSummary, Spacer };
     Kind kind=Kind::Signal; size_t count=0, barsHeld=0; double entryCapital=0;
     bool operator==(const SignalReportRow&) const = default;
 };
@@ -10,6 +10,8 @@ struct SignalReportRow {
 std::vector<SignalReportRow> signalReportRows;
 std::vector<std::vector<std::wstring>> signalReportCells;
 size_t signalReportFormattedRows=0;
+bool signalReportBasicTotals=false;
+double reportBasicTrigger(double side){return std::round(std::abs(side)*100.0)/100.0;}
 const std::vector<std::wstring>& reportCells(size_t i);
 std::vector<std::pair<int,bool>> signalReportSorts{{8,true}};
 const wchar_t* signalReportColumnNames[]{L"Entry bar",L"SIDE",L"Entry time",L"Exit time / status",L"Entry price",L"Exit / mark",L"Quantity",L"Gross P/L",L"Net P/L",L"Commission",L"Return %",L"Bars held"};
@@ -20,8 +22,15 @@ void sortReportColumn(int column,bool extend){
 }
 // Group contiguous exact signed SIDE values without changing secondary ordering.
 void groupSignalReportRows() {
-    if(signalReportSorts.empty() || signalReportSorts.front().first!=1)return;
+    if(!signalReportBasicTotals && (signalReportSorts.empty() || signalReportSorts.front().first!=1))return;
     auto rows=std::move(signalReportRows);signalReportRows.clear();
+    if(signalReportBasicTotals)std::stable_sort(rows.begin(),rows.end(),[](const auto& a,const auto& b){
+        auto ak=reportBasicTrigger(a.side),bk=reportBasicTrigger(b.side);
+        bool descending=!signalReportSorts.empty() && signalReportSorts.front()==std::pair<int,bool>{1,true};
+        if(ak!=bk)return descending?ak>bk:ak<bk;
+        return descending?a.side>b.side:a.side<b.side;
+    });
+    SignalReportRow basic{};basic.kind=SignalReportRow::Kind::BasicSummary;
     for(size_t begin=0;begin<rows.size();){
         size_t end=begin;SignalReportRow total{};total.kind=SignalReportRow::Kind::Summary;total.side=rows[begin].side;
         while(end<rows.size() && rows[end].side==total.side){
@@ -30,6 +39,14 @@ void groupSignalReportRows() {
         }
         total.percent=total.entryCapital>0?100*total.net/total.entryCapital:0;
         signalReportRows.push_back(total);
+        if(signalReportBasicTotals){
+            basic.side=reportBasicTrigger(total.side);basic.count+=total.count;basic.quantity+=total.quantity;
+            basic.gross+=total.gross;basic.net+=total.net;basic.fees+=total.fees;basic.barsHeld+=total.barsHeld;basic.entryCapital+=total.entryCapital;
+            if(end==rows.size() || reportBasicTrigger(rows[end].side)!=basic.side){
+                basic.percent=basic.entryCapital>0?100*basic.net/basic.entryCapital:0;signalReportRows.push_back(basic);
+                basic={};basic.kind=SignalReportRow::Kind::BasicSummary;
+            }
+        }
         if(end<rows.size()){SignalReportRow spacer{};spacer.kind=SignalReportRow::Kind::Spacer;signalReportRows.push_back(spacer);}
         begin=end;
     }
@@ -69,8 +86,8 @@ const std::vector<std::wstring>& reportCells(size_t i) {
     auto& cells=signalReportCells[i];if(!cells.empty())return cells;
     const auto& r=signalReportRows[i];++signalReportFormattedRows;
     if(r.kind==SignalReportRow::Kind::Spacer){cells.resize(12);return cells;}
-    if(r.kind==SignalReportRow::Kind::Summary){
-        cells={std::to_wstring(r.count)+L" signals",fromUtf8(sideName(r.side)),L"",L"",L"",L"",reportNumber(r.quantity),financialNumber(r.gross,2,true),financialNumber(r.net,2,true),reportNumber(r.fees),r.entryCapital>0?reportNumber(r.percent):L"",financialNumber(static_cast<double>(r.barsHeld),0)};return cells;
+    if(r.kind==SignalReportRow::Kind::Summary || r.kind==SignalReportRow::Kind::BasicSummary){
+        cells={std::to_wstring(r.count)+L" signals",r.kind==SignalReportRow::Kind::BasicSummary?L"Basic trigger "+reportNumber(r.side):fromUtf8(sideName(r.side)),L"",L"",L"",L"",reportNumber(r.quantity),financialNumber(r.gross,2,true),financialNumber(r.net,2,true),reportNumber(r.fees),r.entryCapital>0?reportNumber(r.percent):L"",financialNumber(static_cast<double>(r.barsHeld),0)};return cells;
     }
     cells={financialNumber(static_cast<double>(r.entry+1),0),fromUtf8(sideName(r.side)),reportTime(r.entryTime),r.open?L"Open (marked)":reportTime(r.exitTime),reportNumber(r.entryPrice),reportNumber(r.exitPrice),reportNumber(r.quantity),financialNumber(r.gross,2,true),financialNumber(r.net,2,true),reportNumber(r.fees),reportNumber(r.percent),financialNumber(static_cast<double>(r.exit-r.entry),0)};
     return cells;
@@ -141,7 +158,7 @@ LRESULT CALLBACK signalReportProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     switch(msg){
     case WM_CLOSE:ShowWindow(hwnd,SW_HIDE);syncToolbar();return 0;
     case WM_SIZE:MoveWindow(signalReportList,8,44,std::max(20,LOWORD(lp)-16),std::max(20,HIWORD(lp)-92),TRUE);MoveWindow(GetDlgItem(hwnd,1901),8,HIWORD(lp)-40,130,30,TRUE);MoveWindow(GetDlgItem(hwnd,1906),150,HIWORD(lp)-40,std::max(0,LOWORD(lp)-158),30,TRUE);return 0;
-    case WM_COMMAND:if(LOWORD(wp)==1901)reportGoTo();else if(LOWORD(wp)==1902 && HIWORD(wp)==EN_CHANGE && signalReportList)refreshSignalReport();else if(LOWORD(wp)==1903){SetDlgItemTextW(hwnd,1902,L"");SetFocus(GetDlgItem(hwnd,1902));}else if(LOWORD(wp)==1904)exportSignalReport(false);else if(LOWORD(wp)==1905)exportSignalReport(true);return 0;
+    case WM_COMMAND:if(LOWORD(wp)==1901)reportGoTo();else if(LOWORD(wp)==1902 && HIWORD(wp)==EN_CHANGE && signalReportList)refreshSignalReport();else if(LOWORD(wp)==1903){SetDlgItemTextW(hwnd,1902,L"");SetFocus(GetDlgItem(hwnd,1902));}else if(LOWORD(wp)==1907){signalReportBasicTotals=!signalReportBasicTotals;SetDlgItemTextW(hwnd,1907,signalReportBasicTotals?L"Basic totals: ON":L"Basic totals: OFF");refreshSignalReport();}else if(LOWORD(wp)==1904)exportSignalReport(false);else if(LOWORD(wp)==1905)exportSignalReport(true);return 0;
     case WM_TIMER:{
         if(!IsWindowVisible(hwnd))return 0;
         std::wostringstream s;s<<data.time.size()<<L' '<<financialResult.signals.size()<<L' '<<financialResult.bars.data()<<L' '<<financialConfig.study.c_str()<<L' '<<std::setprecision(17)<<financialConfig.multiplier<<L' '<<financialConfig.commission;
@@ -176,7 +193,7 @@ LRESULT CALLBACK signalReportProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
                 RestoreDC(d->nmcd.hdc,saved);DeleteObject(pen);return CDRF_DODEFAULT;
             }
             if(d->nmcd.dwDrawStage==CDDS_ITEMPREPAINT)return CDRF_NOTIFYSUBITEMDRAW;
-            if(d->nmcd.dwDrawStage==(CDDS_ITEMPREPAINT|CDDS_SUBITEM) && d->nmcd.dwItemSpec<signalReportRows.size()){const auto& row=signalReportRows[d->nmcd.dwItemSpec];if(row.kind==SignalReportRow::Kind::Summary)d->clrTextBk=preferences.dark?RGB(42,54,68):RGB(225,234,243);auto it=financialConfig.sides.find(row.side);d->clrText=appTextColor();if(it!=financialConfig.sides.end()){int c=it->second.color;d->clrText=RGB((c>>16)&255,(c>>8)&255,c&255);}if(d->iSubItem==7 || d->iSubItem==8){double pl=d->iSubItem==7?row.gross:row.net;d->clrText=pl<0?RGB(240,70,70):pl>0?RGB(35,190,90):appTextColor();}return CDRF_NEWFONT;}}
+            if(d->nmcd.dwDrawStage==(CDDS_ITEMPREPAINT|CDDS_SUBITEM) && d->nmcd.dwItemSpec<signalReportRows.size()){const auto& row=signalReportRows[d->nmcd.dwItemSpec];if(row.kind==SignalReportRow::Kind::Summary || row.kind==SignalReportRow::Kind::BasicSummary)d->clrTextBk=preferences.dark?RGB(42,54,68):RGB(225,234,243);auto it=financialConfig.sides.find(row.side);d->clrText=appTextColor();if(it!=financialConfig.sides.end()){int c=it->second.color;d->clrText=RGB((c>>16)&255,(c>>8)&255,c&255);}if(d->iSubItem==7 || d->iSubItem==8){double pl=d->iSubItem==7?row.gross:row.net;d->clrText=pl<0?RGB(240,70,70):pl>0?RGB(35,190,90):appTextColor();}return CDRF_NEWFONT;}}
         break;}
     }return DefWindowProcW(hwnd,msg,wp,lp);
 }
@@ -188,8 +205,11 @@ void showSignalReport(){
         SendMessage(filter,EM_SETMARGINS,EC_RIGHTMARGIN,MAKELPARAM(0,28));
         auto clear=CreateWindowW(L"BUTTON",L"Clear SIDE filter",WS_CHILD|WS_VISIBLE|WS_TABSTOP,296,10,24,22,signalReportWindow,reinterpret_cast<HMENU>(1903),wc.hInstance,nullptr);
         SetPropW(clear,L"FIGCharts.ClearSearch",reinterpret_cast<HANDLE>(1));SetWindowSubclass(clear,themedButtonProc,10,0);controlTooltip(clear,L"Clear SIDE filter");
-        auto csv=CreateWindowW(L"BUTTON",L"Export CSV",WS_CHILD|WS_VISIBLE|WS_TABSTOP,332,8,30,26,signalReportWindow,reinterpret_cast<HMENU>(1904),wc.hInstance,nullptr);iconButton(csv,2015,L"Export displayed signals to CSV file...");
-        auto copy=CreateWindowW(L"BUTTON",L"Copy CSV",WS_CHILD|WS_VISIBLE|WS_TABSTOP,370,8,30,26,signalReportWindow,reinterpret_cast<HMENU>(1905),wc.hInstance,nullptr);iconButton(copy,2016,L"Copy displayed signals as CSV to clipboard");
+        auto basic=CreateWindowW(L"BUTTON",signalReportBasicTotals?L"Basic totals: ON":L"Basic totals: OFF",WS_CHILD|WS_VISIBLE|WS_TABSTOP,332,8,140,26,signalReportWindow,reinterpret_cast<HMENU>(1907),wc.hInstance,nullptr);
+        SendMessage(basic,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);SetWindowSubclass(basic,themedButtonProc,10,0);
+        controlTooltip(basic,L"Add totals by absolute SIDE rounded to two decimals, combining positive and negative sides");
+        auto csv=CreateWindowW(L"BUTTON",L"Export CSV",WS_CHILD|WS_VISIBLE|WS_TABSTOP,482,8,30,26,signalReportWindow,reinterpret_cast<HMENU>(1904),wc.hInstance,nullptr);iconButton(csv,2015,L"Export displayed signals to CSV file...");
+        auto copy=CreateWindowW(L"BUTTON",L"Copy CSV",WS_CHILD|WS_VISIBLE|WS_TABSTOP,520,8,30,26,signalReportWindow,reinterpret_cast<HMENU>(1905),wc.hInstance,nullptr);iconButton(copy,2016,L"Copy displayed signals as CSV to clipboard");
         for(auto h:{label,filter,clear})SendMessage(h,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);
         SendMessage(filter,EM_SETCUEBANNER,FALSE,reinterpret_cast<LPARAM>(L"e.g. 4.9"));SendMessage(filter,EM_SETLIMITTEXT,100,0);
         signalReportList=CreateWindowW(WC_LISTVIEWW,L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|LVS_REPORT|LVS_OWNERDATA|LVS_SINGLESEL|LVS_SHOWSELALWAYS,8,8,1200,520,signalReportWindow,nullptr,wc.hInstance,nullptr);
@@ -199,8 +219,8 @@ void showSignalReport(){
         auto button=CreateWindowW(L"BUTTON",L"Go to signal",WS_CHILD|WS_VISIBLE|WS_TABSTOP,8,540,130,30,signalReportWindow,reinterpret_cast<HMENU>(1901),wc.hInstance,nullptr);SendMessage(button,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);SetWindowSubclass(button,themedButtonProc,10,0);
         controlTooltip(button,L"Scroll the chart to the selected signal's entry");
         auto status=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_CENTERIMAGE|SS_ENDELLIPSIS|SS_NOPREFIX,150,540,1000,30,signalReportWindow,reinterpret_cast<HMENU>(1906),wc.hInstance,nullptr);SendMessage(status,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);
-        addPanelFontControls(signalReportWindow,2,420,8);applySignalReportWidths();
-        auto sortHint=CreateWindowW(L"STATIC",L"Sort: click a column; Shift-click to add another",WS_CHILD|WS_VISIBLE,540,13,420,22,signalReportWindow,nullptr,wc.hInstance,nullptr);SendMessage(sortHint,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);
+        addPanelFontControls(signalReportWindow,2,570,8);applySignalReportWidths();
+        auto sortHint=CreateWindowW(L"STATIC",L"Sort: click a column; Shift-click to add another",WS_CHILD|WS_VISIBLE,690,13,420,22,signalReportWindow,nullptr,wc.hInstance,nullptr);SendMessage(sortHint,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);
         SetTimer(signalReportWindow,1,500,nullptr);
     }
     applyTheme();refreshSignalReport();if(!restoringWorkspace)ShowWindow(signalReportWindow,SW_SHOW);RECT r{};GetClientRect(signalReportWindow,&r);SendMessage(signalReportWindow,WM_SIZE,0,MAKELPARAM(r.right,r.bottom));if(!restoringWorkspace)SetForegroundWindow(signalReportWindow);syncToolbar();

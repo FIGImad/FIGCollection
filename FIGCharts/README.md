@@ -2,6 +2,10 @@
 
 Native Windows C++ financial chart viewer using the sibling FIGSignalCpp ChartDirector installation. Supports CSV, FIGDATA binary reports, and SQL Server study history.
 
+## Standalone price importer
+
+`PriceImporter` updates backtesting price CSVs from eSignal chart exports using a separate Windows executable with file browsing, time-zone conversion, interval/gap validation, unusual-price confirmation, overlap replacement, and backups. Build with `powershell -NoProfile -File .\PriceImporter\Build.ps1`, then run `bin\PriceImporter\PriceImporter.exe`. See [PriceImporter/README.md](PriceImporter/README.md) for supported formats, gap policy, and tests.
+
 ## Build and run
 
 Open `FIGCharts.slnx` in Visual Studio 2026 with Desktop development with C++ installed. Build **Release / x64** and start FIGCharts. The executable is `bin/x64/Release/FIGCharts.exe`; the build copies `chartdir70.dll` beside it. The project uses toolset v145, matching FIGSignalCpp. Override the MSBuild `ChartDirectorDir` property to use another ChartDirector installation.
@@ -44,6 +48,8 @@ CSV headers are case-sensitive: `RawTime,Open,High,Low,Close` are required; `Vol
 ## Validation and extension points
 
 `FIGCharts.exe --self-test` exits with code 0 when parser regression tests pass. `FIGCharts.exe --render input.csv output.png` renders the latest 200 bars with the first available numeric study in the lower panel, without opening a window; exit code 1 indicates failure.
+
+`FIGCharts.exe --financial-ui-test input.csv result.txt` checks financial legend repainting and row rebuilding while workspace settings replace old SIDE identities. The input must contain a numeric `_SIDE` study. It runs without keyboard focus, exits with code 0 on success, and writes failures to `result.txt.txt`.
 
 `FIGCharts.exe --ui-test input.csv preview.png` runs native control interaction tests in a hidden window, using a fixture with at least 600 bars. It checks chart selection, volume visibility, crosshair/legend alignment, persistent study additions and style settings, overlay/panel changes, removal, date navigation and drag panning, and saves crosshair and dark-theme previews. It also checks settings persistence, daylight-saving conversion, workspace save/load and the per-row trash action. Failures exit with code 1 and write `preview.png.txt`.
 
@@ -180,3 +186,5 @@ the pointer leaves the plot; an explicit time lock still takes precedence.
 Live Mode's toolbar label and switch are hidden for file sources. During startup,
 workspace dialogs are initialized without being shown, then revealed only in
 their saved final state. An explicit startup file bypasses last-workspace restore.
+
+In Signal Report, **Basic totals: ON/OFF** beside the SIDE filter adds a further subtotal by absolute SIDE rounded to two decimals. For example, -9.8949, 9.8911, and -9.8914 contribute to Basic trigger 9.89. Exact SIDE subtotals remain visible; extra totals use filtered signals and are included in CSV exports. Turn the toggle off to restore the normal sort and grouping.

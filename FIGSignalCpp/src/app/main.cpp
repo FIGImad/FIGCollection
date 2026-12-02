@@ -95,6 +95,8 @@ int backtest_batch(int argc, wchar_t** argv)
             o.jobs = integer();
         else if (name == L"--quantity")
             o.quantity = integer();
+        else if (name == L"--sizing-mode")
+            o.sizing_mode = std::filesystem::path(value).string();
         else if (name == L"--quantity-pct")
             o.quantity_pct = decimal();
         else if (name == L"--capital")

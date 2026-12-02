@@ -109,7 +109,7 @@ void updateFinancial() {
         add(L"TotalBars",FinancialMetric::TotalBars,nullptr,0x8599b5);
         add(prefix+L"_bar_Frq",FinancialMetric::AllFrequency,nullptr,0xffb525);
         add(prefix+L"_ClosePL",FinancialMetric::Number,&FinancialBar::closed,0xffb525);
-        for(const auto& [side,points]:financialResult.sides){const auto& style=financialConfig.sides.at(side);if(!style.show)continue;
+        for(const auto& [side,points]:financialResult.sides){auto found=financialConfig.sides.find(side);if(found==financialConfig.sides.end())continue;const auto& style=found->second;if(!style.show)continue;
             financialSideMetricRows[side]=static_cast<int>(financialRows.size())-pinnedFinancialRows;
             auto label=prefix+L"_"+wide(sideName(side));
             add(label+L"_bar_Frq",FinancialMetric::SideFrequency,nullptr,style.color,side);
@@ -178,7 +178,8 @@ void rebuildFinancial() {
     syncingFinancial=true;SendMessage(financialSides,WM_SETREDRAW,FALSE,0);ListView_DeleteAllItems(financialSides);financialSideRows.clear();
     for(const auto& [side,points]:financialResult.sides) {
         if(!financialSideMatches(side,filter))continue;
-        auto style=financialConfig.sides.at(side); int row=static_cast<int>(financialSideRows.size());financialSideRows.push_back(side);
+        auto found=financialConfig.sides.find(side);if(found==financialConfig.sides.end())continue;
+        auto style=found->second; int row=static_cast<int>(financialSideRows.size());financialSideRows.push_back(side);
         auto name=wide(sideName(side));LVITEMW item{};item.mask=LVIF_TEXT;item.iItem=row;item.pszText=name.data();ListView_InsertItem(financialSides,&item);
         ListView_SetCheckState(financialSides,row,style.show);
         ListView_SetItemText(financialSides,row,1,const_cast<wchar_t*>(L"Change color..."));
@@ -327,7 +328,11 @@ LRESULT CALLBACK financialProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
                 if(d->nmcd.dwDrawStage==CDDS_ITEMPREPAINT) {
                     size_t i=n->hwndFrom==financialSummary?summaryRow(static_cast<int>(d->nmcd.dwItemSpec)):d->nmcd.dwItemSpec+(n->hwndFrom==financialValues?pinnedFinancialRows:0);int color=0x8599b5;
                     if((n->hwndFrom==financialValues || n->hwndFrom==financialSummary) && i<financialRowColors.size()) color=financialRowColors[i];
-                    if(n->hwndFrom==financialSides && i<financialSideRows.size()) color=financialConfig.sides.at(financialSideRows[i]).color;
+                    // Loading pumps paint messages after settings change but before rows rebuild.
+                    if(n->hwndFrom==financialSides && i<financialSideRows.size()) {
+                        auto style=financialConfig.sides.find(financialSideRows[i]);
+                        if(style!=financialConfig.sides.end())color=style->second.color;
+                    }
                     if(n->hwndFrom==financialSummary && i>=financialTopEnabled.size())return CDRF_DODEFAULT;
                     if(n->hwndFrom==financialSummary && !financialTopEnabled[i])color=0x707b8a;
                     d->clrText=RGB((color>>16)&255,(color>>8)&255,color&255);d->clrTextBk=appBackgroundColor();return CDRF_NEWFONT | (n->hwndFrom==financialSummary && !financialCompact?CDRF_NOTIFYPOSTPAINT:0);

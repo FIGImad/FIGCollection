@@ -25,6 +25,7 @@ public sealed class NativeBatchExecutor : IBatchExecutor
         if (c.FixedOutputDirectory) args.Add("--fixed-output-dir");
         if (!string.IsNullOrEmpty(c.CollectionDll))
             args.AddRange(["--collection-dll", Path.GetFullPath(c.CollectionDll)]);
+        if (c.SizingMode != "efs-aum-hlc3") args.AddRange(["--sizing-mode", c.SizingMode]);
         if (c.Quantity == 0)
             args.AddRange(["--quantity-pct", N(c.QuantityPct)]);
         if (c.PriceCacheMode != "off" && string.IsNullOrWhiteSpace(c.PricesCsv))

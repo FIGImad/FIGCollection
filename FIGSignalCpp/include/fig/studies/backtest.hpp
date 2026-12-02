@@ -12,6 +12,8 @@ struct BacktestOptions
     int quantity{15};
     // quantity > 0: fixed contracts; quantity == 0: EFS sizing from initial capital and entry HLC3.
     Decimal quantity_pct{1};
+    // Native entry-only cap against initial capital; legacy behavior remains the default.
+    std::string sizing_mode{"efs-aum-hlc3"};
     Decimal capital{9255000}, multiplier{20}, commission{1.60L}, slippage_points{};
     bool force_close{}, fixed_output{};
     int chart_version{2};

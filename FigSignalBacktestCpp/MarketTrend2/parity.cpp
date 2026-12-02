@@ -1,0 +1,4 @@
+#include "markettrend2.hpp"
+#include <fstream>
+#include <iomanip>
+int main(int argc,char**argv){if(argc!=3)return 2;std::ifstream f(argv[1]);std::string p((std::istreambuf_iterator<char>(f)),{});mt2::Collection c(p,300);std::ofstream out(argv[2]);out<<std::setprecision(17);for(int i=0;i<400;++i){double v=100+(i%40<20?i%20:40-i%40);fig::PriceBar b{.raw_time=1800000000LL+i*300,.open=v,.high=v+.5,.low=v-.5,.close=v};auto r=c.process(b);out<<i;for(auto k:{"MT2_SIDE","MT2_ATR","MT2_SLOPEATR","MT2_EFFICIENCY","MT2_EFFICIENCY_SMOOTHED","MT2_EFFICIENCY_PASS","MT2_STOP","MT2_REASON","MT2_ADX","MT2_ADXBIAS","MT2_PLUSDI","MT2_MINUSDI","MT2_DONCHIAN_UPPER","MT2_DONCHIAN_LOWER","MT2_DONCHIAN_EXIT_UPPER","MT2_DONCHIAN_EXIT_LOWER","MT2_TSI","MT2_TSI_ENTRY_PASS","MT2_TSI_EXIT_PASS"}){out<<',';if(r.studies.at(k))out<<double(*r.studies.at(k));}out<<'\n';}}

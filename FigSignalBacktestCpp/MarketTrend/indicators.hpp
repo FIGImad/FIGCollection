@@ -151,6 +151,8 @@ struct Slope
     std::string tag, dir;
     int back, confirm;
     D flat, threshold, align;
+    bool normalizeAtr{};
+    ProtectionAtr normalizationAtr;
     ScoreAverage slopeAverage, alignmentAverage;
     Confirmation c;
     std::vector<SlopeLine> lines;
@@ -158,10 +160,15 @@ struct Slope
         : tag(str(o, "Tag", "SlopeTrend")), dir(str(o, "Direction", "")), back(positive(o, grouped ? "SlopeLookback" : "SlopeTrendLookback", 6)),
           confirm(entryConfirmation(o, 3)), flat(dec(o, grouped ? "FlatThreshold" : "SlopeTrendFlatThreshold", 0)),
           threshold(dec(o, grouped ? "ScoreThreshold" : "SlopeScoreThreshold", D::parse("0.6"))), align(dec(o, "AlignmentScoreThreshold", 0)),
+          normalizationAtr(positive(o, "SlopeATRLength", 14)),
           slopeAverage(positive(o, "SlopeSmoothing", 14)), alignmentAverage(positive(o, "AlignementSmoothing", 14))
     {
         if (cmp(flat, 0) < 0 || cmp(threshold, 0) <= 0 || cmp(threshold, 1) > 0 || cmp(align, 0) < 0 || cmp(align, 1) >= 0)
             throw std::invalid_argument("Invalid slope thresholds");
+        const auto normalization = str(o, "SlopeNormalization", "Raw");
+        if (normalization != "Raw" && normalization != "ATR")
+            throw std::invalid_argument("SlopeNormalization must be Raw or ATR");
+        normalizeAtr = normalization == "ATR";
         auto add = [&](int n, std::string label)
         {
             auto scaled = std::round((D(n) * dec(o, grouped ? "MAMultiplier" : "TrendMAMultiplier", 1)).number());
@@ -203,7 +210,12 @@ struct Slope
     Opt score, alignmentScore, confirmedTrend, rawTrend;
     void update(double price, StudyBar* output)
     {
-        bool ready = true;
+        const bool atrReady = !normalizeAtr || (normalizationAtr.value && cmp(*normalizationAtr.value, 0) > 0);
+        bool ready = atrReady;
+        if (!atrReady) {
+            slopeAverage.history.clear(); slopeAverage.total = D{};
+            alignmentAverage.history.clear(); alignmentAverage.total = D{};
+        }
         int slopes = 0, alignment = 0;
         Opt previous;
         for (auto& l : lines)
@@ -217,7 +229,8 @@ struct Slope
                 slope = ma - l.past.front();
                 if (back != 1) slope = *slope / back;
                 l.past.pop_front();
-                int d = cmp(absd(*slope), flat) <= 0 ? 0 : cmp(*slope, 0);
+                if (normalizeAtr && atrReady) slope = *slope / *normalizationAtr.value;
+                int d = !atrReady || cmp(absd(*slope), flat) <= 0 ? 0 : cmp(*slope, 0);
                 sign = d;
                 slopes += d;
             }
@@ -647,6 +660,8 @@ struct Oscillator
         {
             const auto central = (D::price(double(ohlcBar.open)) + D::price(double(ohlcBar.high)) +
                                   D::price(double(ohlcBar.low)) + close) / 4;
+            if (groupSlope->normalizeAtr)
+                groupSlope->normalizationAtr.update(D::price(double(ohlcBar.high)), D::price(double(ohlcBar.low)), close);
             groupSlope->update(central.number(), nullptr);
         }
         if (bbRsiLength)

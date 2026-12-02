@@ -82,6 +82,12 @@ internal static class SelfTests
         Reject(() => (c with { Quantity = -1 }).Validate(), "negative quantity");
         Reject(() => (c with { QuantityPct = 0 }).Validate(), "zero allocation");
         Reject(() => (c with { QuantityPct = 1.01m }).Validate(), "excess allocation");
+        Reject(() => (c with { SizingMode = "invalid" }).Validate(), "invalid sizing mode");
+        Reject(() => (c with { SizingMode = "capped-entry-notional", Quantity = 1 }).Validate(), "cap with fixed quantity");
+        (c with { SizingMode = "capped-entry-notional", Quantity = 0 }).Validate();
+        Check(!NativeBatchExecutor.Arguments(c, "parameters", "reports").Contains("--sizing-mode"), "legacy sizing command unchanged");
+        var capArgs = NativeBatchExecutor.Arguments(c with { SizingMode = "capped-entry-notional", Quantity = 0 }, "parameters", "reports").ToList();
+        Check(capArgs[capArgs.IndexOf("--sizing-mode")+1] == "capped-entry-notional", "capped sizing forwarded");
         var previousCulture = CultureInfo.CurrentCulture;
         try
         {

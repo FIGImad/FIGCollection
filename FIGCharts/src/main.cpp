@@ -902,6 +902,17 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     } catch (const std::exception& e) { endDrag(); error(e); }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
+void testFinancialRepaint(){
+    // A queued repaint can still refer to the previous workspace's SIDE rows.
+    {auto styles=financialConfig.sides;auto rows=financialSideRows;
+     financialSideRows={123456.0};financialConfig.sides.erase(123456.0);
+     NMLVCUSTOMDRAW draw{};draw.nmcd.hdr.hwndFrom=financialSides;draw.nmcd.hdr.code=NM_CUSTOMDRAW;
+     draw.nmcd.dwDrawStage=CDDS_ITEMPREPAINT;draw.nmcd.dwItemSpec=0;
+     SendMessage(financialWindow,WM_NOTIFY,0,reinterpret_cast<LPARAM>(&draw));
+     if(!financialUiTestError.empty())throw std::runtime_error("Stale financial SIDE repaint: "+financialUiTestError);
+     financialConfig.sides.clear();financialRowsDirty=true;updateFinancial();rebuildFinancial();
+     financialConfig.sides=std::move(styles);financialSideRows=std::move(rows);financialRowsDirty=true;rebuildFinancial();updateFinancial();}
+}
 void testInterface(const std::filesystem::path& output) {
     {LoadingIndicator indicator(L"Testing responsive loading...");
         SetTimer(indicator.dialog,99,10,[](HWND h,UINT,UINT_PTR,DWORD){SetPropW(h,L"LoadingTimerServiced",reinterpret_cast<HANDLE>(1));});
@@ -1785,6 +1796,7 @@ void testInterface(const std::filesystem::path& output) {
     require(workspaceSnapshot()!=workspaceBaseline,"Workspace dirty detection failed");
     options.autoScale=true;options.priceOnly=false;
     gotoSelectionSet=false;gotoSelection={};
+    testFinancialRepaint();
     loadWorkspace(workspaceTest);
     require(lockedTime==savedLockedStamp&&selectedBar()==lockedBar(),"Workspace must restore locked timestamp and frozen selection");
     require(detailsStudyNames==savedJsonNames&&detailsActiveTab==savedJsonActive,"Workspace must restore JSON tabs and active selection");
@@ -1857,6 +1869,14 @@ void testInterface(const std::filesystem::path& output) {
          require(total.entryCapital==400 && total.percent==4.5,"Summary return must weight net profit by entry capital");
          signalReportCells.assign(3,{});require(reportCells(2)[1]==fromUtf8(sideName(total.side)) && reportCells(2)[10]==reportNumber(4.5),"Summary must show SIDE without total and weighted return");
          signalReportRows.back().entryCapital=0;signalReportCells[2].clear();require(reportCells(2)[10].empty(),"Summary return must be empty for zero entry capital");
+         signalReportBasicTotals=true;
+         a.side=-9.8949;b.side=9.8911;auto c=a;c.side=-9.8914;auto d=b;d.side=9.90;
+         signalReportRows={a,d,b,c};groupSignalReportRows();
+         std::vector<SignalReportRow> basicTotals;for(const auto& row:signalReportRows)if(row.kind==SignalReportRow::Kind::BasicSummary)basicTotals.push_back(row);
+         require(basicTotals.size()==2,"Basic totals must separate different two-decimal triggers");
+         auto basic=std::find_if(basicTotals.begin(),basicTotals.end(),[](const auto& row){return row.side==9.89;});
+         require(basic!=basicTotals.end() && basic->count==3 && basic->net==27 && basic->quantity==6 && basic->entryCapital==500 && basic->percent==5.4,"Basic totals must combine signs and precise sides without double counting");
+         signalReportBasicTotals=false;
          signalReportRows=std::move(reportBackup);signalReportSorts=std::move(sortsBackup);
          data=std::move(savedData);}
         options.first=0;options.count=120;crossVisible=false;signalNavigationBar=SIZE_MAX;financialRowsDirty=true;financialDisplayBar=SIZE_MAX;updateFinancial();
@@ -1933,7 +1953,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     Gdiplus::GdiplusStartupInput input; ULONG_PTR token; Gdiplus::GdiplusStartup(&token, &input, nullptr);
     int argc; auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     bool workspaceTest=argc==4 && std::wstring(argv[1])==L"--workspace-test";
-    testing = workspaceTest || (argc == 4 && std::wstring(argv[1]) == L"--ui-test");
+    bool financialTest=argc==4 && std::wstring(argv[1])==L"--financial-ui-test";
+    testing = financialTest || workspaceTest || (argc == 4 && std::wstring(argv[1]) == L"--ui-test");
     enumerateZones(); if (!testing) readPreferences(preferenceFolder() / L"preferences.txt");
     int result = 0;
     try {
@@ -1957,7 +1978,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             if(!testing && argc<=1) loadLastWorkspace();
             if(workspaceTest){bool loaded=loadWorkspaceOrNew(argv[2]);if(!loaded && (!data.time.empty() || !workspacePath.empty() || financialWindow))throw std::runtime_error("Workspace recovery did not reset state");if(!loaded)result=2;}else if (argc > 1) {std::filesystem::path input=argv[testing ? 2 : 1];if(!testing && _wcsicmp(input.extension().c_str(),L".figworkspace")==0)loadWorkspaceOrNew(input);else load(input);}
             startupLoading=false;
-            if (testing) { if(!workspaceTest)testInterface(argv[3]); DestroyWindow(window); }
+            if (testing) { if(financialTest){for(const auto& study:data.studies)if(isSideStudy(study.name)){financialConfig.study=study.name;break;}financialResult=calculateFinancial(data,financialConfig);showFinancial();if(financialSideRows.empty())throw std::runtime_error("Financial repaint test requires SIDE rows");testFinancialRepaint();}else if(!workspaceTest)testInterface(argv[3]); DestroyWindow(window); }
 
             ACCEL shortcuts[]{ {FVIRTKEY | FCONTROL, 'G', Goto} };
             auto accelerators=CreateAcceleratorTableW(shortcuts,1);

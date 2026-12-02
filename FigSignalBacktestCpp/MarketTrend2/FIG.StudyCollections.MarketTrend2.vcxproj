@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{EB4895D3-12B6-4D81-930C-C3BDAB298165}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword><RootNamespace>FIG.StudyCollections.MarketTrend2</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Release'">false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset><CharacterSet>Unicode</CharacterSet>
+    <WholeProgramOptimization Condition="'$(Configuration)'=='Release'">false</WholeProgramOptimization>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <Import Project="..\..\FIGSignalCpp\build\NativeStudies.props" />
+  <ItemGroup>
+    <ClCompile Include="plugin.cpp" />
+    <ClInclude Include="*.hpp;*.inc" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\FIGSignalCpp\FIGStudyCore.vcxproj"><Project>{D204C4AD-C8E5-48A7-81AB-A6EC4B546ED4}</Project><LinkLibraryDependencies>true</LinkLibraryDependencies></ProjectReference>
+  </ItemGroup>
+  <PropertyGroup><OutDir>$(ProjectDir)..\bin\$(Configuration)\Plugins\MarketTrend2\</OutDir></PropertyGroup><ItemDefinitionGroup><ClCompile><FloatingPointModel>Strict</FloatingPointModel><DisableSpecificWarnings>4100;4101;4189;%(DisableSpecificWarnings)</DisableSpecificWarnings></ClCompile><Link><AdditionalDependencies>OleAut32.lib;WindowsApp.lib;%(AdditionalDependencies)</AdditionalDependencies></Link></ItemDefinitionGroup><Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>
+
+
+
